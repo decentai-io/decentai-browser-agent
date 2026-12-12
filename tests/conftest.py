@@ -8,27 +8,27 @@ from tests.harness import ROOT, Agents, Installed, Place, stands_for  # noqa: F4
 
 # The stubs serve plain http under the services' own names: a secret's base address may be one, here alone.
 os.environ[BaseAddress.UNDER_TEST] = "1"
-# The platform's checks are loaded from its checkout, which the tests never write in.
+# The engine's checks are loaded from its checkout, which the tests never write in.
 sys.dont_write_bytecode = True
 
 
 @pytest.fixture
 def agents():
-    """Every agent, by its own id: each a program of its own, started at its first call, as a chat starts one."""
+    """Every agent, by its own id: each a run of its own, started at its first call, as a session starts one."""
     return Agents()
 
 
 @pytest.fixture(autouse=True)
 def _place():
-    """Each test runs on one loop, with a way out of its own; its programs end with it."""
+    """Each test runs on one loop, with a network proxy of its own; its runs end with it."""
     place = Place()
     yield place
     place.end()
 
 
 def resource(manifest: dict, kind: str, resource_id: str) -> dict:
-    """One declared resource of the manifest's, by kind and id."""
-    return next(r for r in manifest["resources"][kind] if r["id"] == resource_id)
+    """One kind of record that the manifest declares, by "secrets" or "data", and its id."""
+    return next(r for r in manifest["records"][kind] if r["id"] == resource_id)
 
 
 def declaring(agent: Installed, hosts) -> Installed:

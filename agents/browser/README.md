@@ -1,10 +1,16 @@
 # Browser
 
-A real web browser, driven by the chat's model, with no site-specific
-code. Given a goal and a page it reads the page, decides a few actions,
-runs them, sees what each one changed, and reads again — up to a step
-budget — while the person watches it live in the chat, with an
-inspector beside the page, and takes it over when a site wants a human.
+A real web browser, driven by the session's model, with no
+site-specific code. Given a goal and a page it reads the page, decides a
+few actions, runs them, sees what each one changed, and reads again — up
+to a step budget — while the members watch it on the session's screen,
+and take it over when a site wants a person.
+
+## Try
+
+- **Shop**: "Go to www.example-store.com and put two adjustable dumbbells under 500 in my basket, then show me the basket."
+- **Find and compare**: "On www.example-travel.com, find flights to Cairo next Friday under 2000 and list the three cheapest with times."
+- **Fill a form**: "Open https://www.example.com/support and submit a ticket saying our invoice 2041 is wrong; use my saved details."
 
 ## What the model sees, and what it answers
 
@@ -26,19 +32,18 @@ Beside the page: the goal and whether the person asked only to look
 with where each step stands, the ledger (pages visited, presses the
 person approved), the records kept, every action with **what it
 changed** (a new address, a dialog, lines that came and went, or "no
-visible effect"), what the person said, the site's notes, and what an
-earlier run in the same chat did.
+visible effect"), what the person did on the screen, the site's notes,
+and what an earlier call in the same session did.
 
 The model answers with one JSON object: up to six **actions**, run in
-order; a few words on what it does **next** (the person reads them in
-the inspector); and its plan when the plan changed. It writes no
-reasoning into the answer: a step asks for low effort, and only finding
-another way, when stuck, asks for the chat's own. What stays the same for
-the whole run — the instructions, the goal, whether to only look, the
-earlier run, the site's notes — is sent as the system text, the part a
-provider caches; the plan, the ledger, the actions and the page follow
-in the step's own text. A provider that refuses to answer (its content
-filter) is said as that, and two refusals in a row end the run.
+order; a few words on what it does **next**; and its plan when the plan
+changed. Each action is shown to the members as the call's progress as
+it runs. It writes no reasoning into the answer. What stays the same for
+the whole call — the instructions, the goal, whether to only look, the
+earlier call, the site's notes — comes first in the text the model is
+given, the part a provider caches; the plan, the ledger, the actions and
+the page follow. A provider that refuses to answer (its content filter)
+is said as that, and two refusals in a row end the run.
 
 How much of each part it is shown is a share of the step's prompt
 (`tools/memory.py`); everything is kept by the code and nothing is
@@ -53,8 +58,7 @@ failed, it changed nothing, it opened another page, a tab or a dialog,
 or it read something the model must see. An action that changed nothing
 is not done again on the same page: the second try is refused, and the
 model is told. Three actions in a row that changed nothing, or a run
-going in circles, get one call at the chat's own effort, with a
-picture, to find another way. When that comes to nothing too, the
+going in circles, get one call, with a picture, to find another way. When that comes to nothing too, the
 person is offered the browser, once for a page, before the run gives
 up.
 
@@ -82,7 +86,7 @@ words (`tools/inspector.py`).
 | `console` | What the page logged, and its errors | Free |
 | `request` | An address of the page's own site, fetched with the page's session | GET only, the same site only |
 | `extract` | JavaScript that only reads, run on a copy of the page | Not asked: see below |
-| `script` | JavaScript, run in the live page | The person's approval every time, asked in the chat with the reason and the code whole. 600 characters at most |
+| `script` | JavaScript, run in the live page | The person's approval every time, asked as a question with the reason and the code whole. 600 characters at most |
 
 An **extraction** runs in a script world of its own, which the page's
 scripts cannot reach. Its `document` is a copy of the page. It has no
@@ -92,68 +96,75 @@ away). The page's own requests are held while it runs. The live page is
 watched meanwhile: if it changes — by the code reaching past its copy,
 or by the page itself, which cannot be told apart — that is reported,
 and every later extraction in the run is asked of the person like a
-script. Each extraction shows in the inspector's Pending list while it
-runs.
+script. Each extraction shows as the call's progress when it runs.
 
 Cookies, stored values and headers are never shown: they are the
 person's session, not the page's content.
 
-## The inspector
+## The screen
 
-Beside the page, the live view has a tab that cannot be closed:
+While a call works, the browser is on the session's screen: a picture
+of the page (its 1280 × 800 viewport, a JPEG of at most 1 MiB) handed
+over through the file proxy, a new one after each action and about
+once a second meanwhile, several a second while a member's hand is on
+it. A member's pointer, keys and text reach the page as they come
+(`tools/driver.py`, `dispatch`); a key with others held is pressed as
+one, and typing comes as text. What they did is told back in words —
+"clicked the button 'Add to basket'", "typed into the field 'Email'",
+"entered the password" — never what they typed. The screen closes when
+the call ends.
 
-- what the agent does now and plans next;
-- the plan;
-- what is about to happen: a script, an extraction, a press waiting for
-  approval, a request, a sign-in;
-- each action with what it changed and how long it took (and the model
-  time it cost);
-- the page's requests, the agent's own marked apart, and those the
-  address policy refused;
-- the console;
-- the run's figures: steps, model calls and time, browser time, cards
-  asked, repeats refused.
-
-It is sent as the call's `inspector` note, whole each time (the newest
-replaces the one before), at most a few times a second. Its shape is
-the `inspector` event's, version 1 (`tools/live.py`). It holds no
-control: approvals stay on the platform's cards.
+A member who acts on the screen while a run works takes the browser:
+the run pauses, their hand reaches the page, and they are asked to
+answer Done when they are finished, or Stop to end the run. The model
+is then told what they did and looks again at the page as they left it.
 
 ## Functions
 
 | Function | Level | What it does |
 |---|---|---|
-| `browse_run` | 1 | Does what the goal says from `start_url`, up to `max_steps` (60 by default, 200 at most). Without `start_url` it continues on the page the chat's browser was left at. `files` are what the person attached for a page to take (`upload`). Returns the outcome (`done`, `stopped`, `stopped_by_person` when the user answered Stop, `failed`, `budget`), a summary, the records found, the steps taken, the final URL, a screenshot's `file_ref`, what was approved, how many handoffs, any downloads (each returned to the chat as a file), and the run's figures |
-| `browse_watch` | 0 | Shows the chat's browser in the live view before anything is asked of it, so the person can look, sign in or go somewhere; the model calls it when the person wants to see or use the browser, not as a step in a task. `action: quit` closes the browser and remembers where it was |
+| `browse_run` | 1 | Does what the goal says from `start_url`, up to `max_steps` (60 by default, 200 at most). Without `start_url` it continues on the page the session's browser was left at. `files` are the ids of files a member gave for a page to take (`upload`). Returns the outcome (`done`, `stopped`, `stopped_by_person` when a member answered Stop, `failed`, `budget`), a summary, the records found, the steps taken, the final URL, a screenshot's id (`file_ref`), what was approved, how many handoffs, any downloads (each handed over as a file), and the run's figures. Records too many for the result are handed over whole as `records.json` (`records_file`), and several are also told as a table, in parts when long |
+| `browse_watch` | 0 | Shows the session's browser on the screen before anything is asked of it, so a member can look, sign in or go somewhere, and asks them to answer when they are done (or to close the browser); the model calls it when a member wants to see or use the browser, not as a step in a task. `action: quit` closes the browser and remembers where it was |
 | `browse_screenshot` | 0 | Opens a page and returns a screenshot as a file, with its title and final URL |
 
-A process serves one chat, so it holds one browser: it stays open after
-a run, and a follow-up in the same chat continues where the last run
-stopped. Chromium is most of a process's memory, so a browser nobody
-has used for three minutes (`DECENTAI_BROWSER_IDLE_SECONDS`, 180) is
-closed; where it was and what the last run did are kept, and the next
-run opens a browser there, signed in by the site's session.
+A run serves one session, so it holds one browser: it stays open after
+a call, and a follow-up in the same session continues where the last
+call stopped. After each call the run asks its runtime to wait for it
+as long as the browser is kept. Chromium is most of a run's memory, so a
+browser nobody has used for three minutes
+(`DECENTAI_BROWSER_IDLE_SECONDS`, 180) is closed; where it was and what
+the last call did are kept while the run lives, and the next call opens
+a browser there, signed in by the site's session.
+
+What the run is given: 1,024 MiB of memory (Chromium's renderer and
+browser processes, with the run's `/tmp` and `/dev/shm`, which count
+against it), one CPU, and 256 processes and threads (Chromium starts a
+few dozen).
 
 ## The moments that are the person's
 
 - **A sign-in, in whatever shape the site gives it.** An email on one
   page and the password on the next, a company number beside both, a
   PIN, a code: on each page the model names the fields that take the
-  person's own values, and the site's login (a `logins` secret, one
-  per domain) is asked for exactly those — handed over when it holds
-  them; when it does not, they are its form's questions, which the
-  person fills in on the platform's form. A field is named by what
-  the form says it is (a password input, the form's own marking of a
-  user name or a one-time code) or by what the model says it is, never
-  by the words on the page, which are in any language. A code is asked
-  each time and never stored. The values reach the page and nothing
-  else: not the model's prompt, not the history.
+  person's own values, and the site's sign-in (a `logins` secret, kept
+  under the site's name and the account) is read when one holds them
+  all. When none does, a member is asked a question that makes one: the
+  site, the account to find it by, and the fields the page wants, the
+  password as a secret field; the account a page before gave is filled
+  in already, so one secret holds the whole sign-in. A field is named
+  by what the form says it is (a password input, the form's own marking
+  of a user name or a one-time code) or by what the model says it is,
+  never by the words on the page, which are in any language. A code is
+  asked each time, as a question with a secret field, and never kept.
+  The values reach the page and nothing else: not the model's prompt,
+  not the history.
 - **A press that cannot be taken back.** Before a button is pressed or
   a form sent by POST, a second model call — the judge
   (`tools/judge.py`) — is shown the control, its form and the screen
   around it, and says what the press does: it looks, it changes
   something the person can take back, or it commits. One that commits
-  stops for the person's approval (asked in the chat), and so does any
+  stops for the person's approval (asked as a question: Go ahead or
+  Stop), and so does any
   change when they asked only to look. A judge that cannot be read is
   asked once more; then its answer is one that commits. A plain link,
   a search box, a form sent by GET and a choice in a list of no form are
@@ -166,16 +177,15 @@ run opens a browser there, signed in by the site's session.
   "Place order") is not asked again.
 - **A page that wants a human.** A CAPTCHA, an approval on the person's
   phone, a sign-in a script may not do: the model sees it and hands the
-  browser over, the agent feeds the person's hand to the page, and
-  continues when they press Done. A run that got nowhere, and found
+  browser over — the screen, and a question asking them to do it there
+  and answer — the agent feeds the person's hand to the page, and
+  continues when they answer Done. A run that got nowhere, and found
   no other way, offers the browser too, once for a page, before it
   gives up.
 - **A script.** See above: theirs to allow, each time. An extraction is
   not, unless one was seen to change the page.
-- **The tabs.** A page a click opened in a new tab comes to the front.
-  Every frame tells of the open tabs, the live view shows them, and the
-  person goes to one, closes one or opens one — which takes the
-  browser, as any hand on it does.
+- **A new tab.** A page a click opened in a new tab comes to the front:
+  it is the page the run reads and the picture on the screen.
 
 ## What it keeps
 
@@ -187,48 +197,55 @@ run opens a browser there, signed in by the site's session.
   did themselves, and the names the sign-in's fields are saved under —
   each rewritten on its own after a run, read before the next on that
   site.
-- **Sign-ins** (`logins` secrets): what each site's sign-in asks, by
-  field name, under the site's domain; a one-time code is never kept.
-- **Where the browser was**, in the process only: the address the
-  chat's browser was at when it closed, so the next run or watch in
-  that chat without an address starts there.
+- **Sign-ins** (`logins` secrets, made by a member's answer): what each
+  site's sign-in asks, by field name, under the site's name and the
+  account; a one-time code is never kept.
+- **Where the browser was**, in the run only: the address the session's
+  browser was at when it closed, so the next run or watch in that
+  session without an address starts there.
 
-The final screenshot of every run, and any file the model chose to
-download, are returned to the chat as its files; nothing keeps them.
+A site's session is kept whole when it fits in 100 KiB, and as its
+cookies alone when it does not. The final screenshot of every run, and
+any file the model chose to download, are handed over as the session's
+files; nothing keeps them.
 
 ## Where it may go
 
 Every navigation and every request the page makes is checked: loopback
 and private addresses are refused, so a browser on the runtime host
-cannot reach a metadata service or the platform itself.
+cannot reach a metadata service or the engine itself.
 `DECENTAI_WEB_ALLOW_LOOPBACK=1` is the tests' escape. In the sandbox
-the browser is handed the sandbox's way out (`HTTPS_PROXY`), which
-looks each name up and makes the same check; a page it refused is said
-with its reason, asked of the way out with a tunnel.
+the browser is handed the sandbox's network proxy (`HTTPS_PROXY`),
+which looks each name up and makes the same check; a page it refused
+is said with its reason, read from the proxy's answer.
 
 ## What it carries
 
-The program carries Playwright and its driver, pinned in
-`requirements.txt`, and Chromium with them, under `chromium/` at the
-program's root (`publish/chromium.sh` makes it for each machine): the
-build Playwright wants, the system libraries it loads that the sandbox's
-base lacks, and fonts. Outside a program, in a checkout, Playwright's own
-install serves (`playwright install --no-shell chromium`). Chromium runs without its own sandbox
+The package carries Playwright and its driver, pinned in
+`requirements.txt`, and Chromium with them, under `app/chromium/`
+(`publish/chromium.sh` makes it for each CPU architecture, on the
+sandbox's base `python-3.14`): the build Playwright wants, the system
+libraries it loads that the base lacks, and fonts. A start command sets
+no environment, so the agent points Playwright, the loader and
+fontconfig at them itself before Chromium starts (`tools/driver.py`).
+Outside a package, in a checkout, Playwright's own install serves
+(`playwright install chromium`). Chromium runs without its own sandbox
 (`--no-sandbox`: the sandbox it runs in refuses the namespaces it would
-make) and keeps its shared memory out of the small `/dev/shm` (`--disable-dev-shm-usage`). Each Playwright
-release wants one browser build: Playwright 1.59.0 and `chromium-1217`
-go together. A missing browser is reported in the run's summary, not
-hidden. Set `DECENTAI_BROWSER_HEADLESS=0` to watch it on a machine with
-a screen.
+make) and keeps its shared memory out of `/dev/shm`
+(`--disable-dev-shm-usage`). Each Playwright release wants one browser
+build: Playwright 1.59.0 and `chromium-1217` go together. A missing
+browser is reported in the run's summary, not hidden. Set
+`DECENTAI_BROWSER_HEADLESS=0` to watch it on a host with a screen.
 
 ## Tests
 
-`tests/test_browser.py` runs the agent as its own program with a real
-Chromium against a loopback shop: a login, items, a basket, an order
-button, and a page that wants a human. The chat's model is scripted;
-the person is a scripted asker who fills in the platform's form.
+`tests/test_browser.py` runs the agent as its own run with a real
+Chromium against a loopback shop: a sign-in, items, a basket, an order
+button, and a page that wants a human. The session's model is scripted;
+the members are a scripted person who answers the questions — the one
+that makes a sign-in a secret among them — and acts on the screen.
 `tests/test_browser_revision.py` proves the judge, the memory, the
-looking beneath and the tabs: the shop has a sign-in over two pages in
+looking beneath and a new tab: the shop has a sign-in over two pages in
 Arabic, a list it fetches as data, a link that opens a new tab, and a
-page where nothing moves. `tests/test_browser_proxy.py` runs it
-behind the tests' way out, which refuses a name that resolves inside.
+page where nothing moves. `tests/test_browser_proxy.py` runs it behind
+the tests' network proxy, which refuses a name that resolves inside.

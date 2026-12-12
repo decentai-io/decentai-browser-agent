@@ -1,8 +1,8 @@
 """What a run remembers, and how much of it the mind is shown.
 
 Everything is kept by the code, never rewritten by the model: every
-action and what it changed, every record, every page visited, every
-word the person said, and what an earlier run in this chat did. What is
+action and what it changed, every record, every page visited, and what
+an earlier run in this session did. What is
 *shown* at a step is budgeted — a share of the step's prompt each:
 
 - **The plan.** Each step of it has a state, so where the run stands is
@@ -81,7 +81,7 @@ class SiteNotes:
     )
     SECTION_CHARS = 900
     #: The names the person's values are saved under on this site: a
-    #: field asked under another name would put a card in front of
+    #: field asked under another name would put a question in front of
     #: them for a value they already gave.
     NAMES = "NAMES OF THE SIGN-IN FIELDS"
 
@@ -143,7 +143,7 @@ class WorkingMemory:
     PROMPT_CHARS = int(os.environ.get("DECENTAI_BROWSER_PROMPT_CHARS") or 48000)
     #: What each part may take of it. The page's outline takes what the
     #: others leave, and never less than its own share.
-    SHARES = {"actions": 0.20, "ledger": 0.06, "records": 0.08, "notes": 0.06, "said": 0.03,
+    SHARES = {"actions": 0.20, "ledger": 0.06, "records": 0.08, "notes": 0.06,
               "earlier": 0.05, "page": 0.45}
     #: The newest actions are always shown whole.
     WHOLE = 4
@@ -153,12 +153,11 @@ class WorkingMemory:
     def __init__(self):
         self.actions: List[Dict[str, str]] = []
         self.records: List[Dict[str, Any]] = []
-        self.said: List[str] = []
         #: every address the run looked at, oldest first, once each
         self.visited: List[str] = []
         #: presses the person approved, in words
         self.approved: List[str] = []
-        #: what an earlier run in this chat did, when this one continues it
+        #: what an earlier run in this session did, when this one continues it
         self.earlier = ""
 
     def share(self, part: str) -> int:
@@ -167,10 +166,6 @@ class WorkingMemory:
     # -- what is kept ------------------------------------------------------------------
     def did(self, action: str, result: str, state: str = "ok") -> None:
         self.actions.append({"action": str(action), "result": str(result), "state": state})
-
-    def heard(self, text: str) -> None:
-        self.said.append(str(text)[:2000])
-        self.did("the person said", str(text)[:600])
 
     def keep(self, records: List[Dict[str, Any]]) -> int:
         kept = [r for r in records if isinstance(r, dict) and r]
@@ -186,7 +181,7 @@ class WorkingMemory:
         self.visited.append(url)
 
     def handed_on(self, goal: str, outcome: str, summary: str) -> str:
-        """What this run did, as the next run in the chat is told it."""
+        """What this run did, as the next run in the session is told it."""
         lines = [f"- {a['action']} → {cut(a['result'], 160)}" for a in self.actions[-15:]]
         return (f"Goal: {goal}\nOutcome: {outcome}: {cut(summary, 600)}\n"
                 f"Pages: {', '.join(self.visited[-8:])}\n{len(self.records)} records kept.\n"
@@ -246,15 +241,6 @@ class WorkingMemory:
         if len(lines) < len(self.records):
             head += f" — the newest {len(lines)} are shown; recall finds the others"
         return head + ("\n" + "\n".join(reversed(lines)) if lines else "")
-
-    def said_shown(self) -> str:
-        room, lines = self.share("said"), []
-        for text in reversed(self.said):
-            if len(text) > room and lines:
-                break
-            lines.append(f"- {cut(text, room)}")
-            room -= len(text)
-        return "\n".join(reversed(lines))
 
     def recall(self, query: str, limit: int) -> str:
         """What was kept that holds every word asked for: records

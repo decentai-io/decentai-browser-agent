@@ -41,8 +41,8 @@ NAME_MAX = 40
 
 
 def field_of(element: Dict, said: Dict) -> Dict:
-    """One field of a sign-in as the platform is asked for it: the name
-    its value is saved under, the label the person reads on the card,
+    """One field of a sign-in as the person is asked for it: the name
+    its value is saved under, the label the person reads on the question,
     whether it is a secret, and whether it is asked every time.
 
     The name comes from the form, not from its words: a password input

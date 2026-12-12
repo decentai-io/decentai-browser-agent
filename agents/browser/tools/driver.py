@@ -6,26 +6,25 @@ order: headings, words, and every control it could act on, each with a
 number that stays the same for as long as the page does — so "clicked
 [12] 'Add to basket'" still means that button three steps later. A
 picture is taken only when one is asked for: the outline is what the
-model reads. ``frame`` is the plain picture for the live view, and
-``dispatch`` feeds the person's own hand to the page when they take
-over.
+model reads. ``frame`` is the plain picture for the run's screen, and
+``dispatch`` feeds what a member does on the screen to the page.
 
 After an action the driver waits for what the action causes, not for a
 fixed time: a new page to load when one is on its way, then the page to
 stop changing (QUIET_JS), never longer than a short cap. A page whose
 analytics never fall silent is not waited on for seconds.
 
-Nothing here talks to the platform; the tool does that.
+Nothing here talks to the runtime; the tool does that.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import tempfile
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -36,8 +35,9 @@ from standard import Tunnel, TunnelRefused
 from .inspector import Inspector
 from .policy import AddressPolicy
 
-#: The Chromium the program carries beside its code (publish/chromium.sh): its build, the libraries the sandbox's
-#: base lacks, and fonts. Not there in a checkout, where Playwright's own install serves.
+#: The Chromium the package carries beside its code, at /app/chromium (publish/chromium.sh): its build, the libraries
+#: the base lacks, and fonts. A start command sets no environment, so they are set here, before Chromium starts. Not
+#: there in a checkout, where Playwright's own install serves.
 CARRIED = Path(__file__).resolve().parents[3] / "chromium"
 if CARRIED.is_dir():
     os.environ.update(PLAYWRIGHT_BROWSERS_PATH=str(CARRIED / "browsers"), LD_LIBRARY_PATH=str(CARRIED / "lib"),
@@ -51,9 +51,6 @@ READ_CHARS = 40000
 #: either, the outline says how much more there is and how to read it.
 CONTROLS_MAX = 400
 OUTLINE_CHARS = 24000
-#: How many tabs are told of, and how often their names are read again.
-TABS_MAX = 20
-TABS_FRESH_SECONDS = 1.0
 #: Reads of a page before it is shown as unreadable: one being replaced
 #: by the next (a redirect after a form) is waited for and read again.
 READ_ATTEMPTS = 3
@@ -183,11 +180,10 @@ class Driver:
         #: what the pages fetched and logged, and the ways to look
         #: beneath the picture
         self.inspector = Inspector(self)
-        self._tabs: List[Dict[str, Any]] = []
-        self._tabs_read = 0.0
         #: counts every tab that came, went or came to the front
         self._tabs_changed = 0
-        self._tabs_as_of = -1
+        #: keys a member pressed with others held: their own up is not sent
+        self._combined: set = set()
         self._adopted: List[Any] = []
         #: counts the page in front going to a new document
         self._navigated = 0
@@ -261,8 +257,8 @@ class Driver:
     #: fingerprint, no security key — those are on the person's own
     #: device, and this browser runs on the runtime's host. Left alone,
     #: a passkey request here waits for a window that never opens, and
-    #: the page waits with it, whoever drives: a run, or the person in
-    #: the live view. So the browser says what is true — no platform
+    #: the page waits with it, whoever drives: a run, or the person on
+    #: the screen. So the browser says what is true — no platform
     #: authenticator — and a passkey request is refused at once, the
     #: way it is when a person presses Cancel; the site then offers its
     #: other ways to sign in. Password credentials are left as they are.
@@ -456,19 +452,17 @@ class Driver:
         except Exception:
             return b""
 
-    #: What the live view accepts for one frame (the standard's 300 KB
-    #: of base64, with room), and the qualities tried to fit a
-    #: picture-heavy page under it. A frame over the cap is not shown,
-    #: and a shop's front page at quality 50 is over it — the person
-    #: then watched nothing at all.
-    FRAME_MAX_BYTES = 225_000
+    #: What the screen takes for one picture (1 MiB), and the qualities
+    #: tried to fit a picture-heavy page under it. A picture over the cap
+    #: is not shown, and the person would then watch nothing at all.
+    FRAME_MAX_BYTES = 1024 * 1024
     FRAME_QUALITIES = (50, 35, 25, 15)
     #: While the person drives, a lighter picture: capture and transfer
     #: are what stand between their hand and what they see.
     FAST_QUALITIES = (30, 20, 12)
 
     async def frame(self, fast: bool = False) -> bytes:
-        """The plain picture, for the live view, small enough to send."""
+        """The plain picture, for the screen, small enough to send."""
         image = b""
         for quality in (self.FAST_QUALITIES if fast else self.FRAME_QUALITIES):
             try:
@@ -514,7 +508,7 @@ class Driver:
             raise DriverError(f"{url} cannot be visited: {refused}." if refused
                               else f"{url} did not load: {self._short(exc)}")
         refused = await self._refused_by_the_way_out(answer.url) if answer is not None \
-            and answer.status in (403, 502) else ""
+            and answer.status in (400, 403, 502) else ""
         if refused:
             raise DriverError(f"{url} cannot be visited: {refused}.")
         await self.quiet(1500)
@@ -534,11 +528,24 @@ class Driver:
             link = await asyncio.to_thread(Tunnel.open, parts.hostname or "",
                                            parts.port or (443 if parts.scheme == "https" else 80), 15)
         except TunnelRefused as refused:
-            return refused.reason.strip().rstrip(".") or "the way out refused it"
+            return self._reason(refused.reason) or "the way out refused it"
         except OSError:
             return ""
         link.close()
         return ""
+
+    @staticmethod
+    def _reason(said: str) -> str:
+        """A refusal's words: a network proxy answers with its error and
+        its detail as JSON, an older way out with a line of words."""
+        said = str(said or "").strip()
+        if said.startswith("{"):
+            try:
+                found = json.loads(said)
+                said = str(found.get("detail") or found.get("error") or "") if isinstance(found, dict) else said
+            except ValueError:
+                pass
+        return said.strip().rstrip(".")
 
     async def back(self) -> None:
         try:
@@ -650,31 +657,6 @@ class Driver:
         self._tabs_changed += 1
         await self.quiet(600)
 
-    async def tabs(self) -> List[Dict[str, Any]]:
-        """The open tabs, in their order, for whoever watches: a name,
-        where it is, and which one is in front. Read again at most
-        every TABS_FRESH_SECONDS — a frame ten times a second does not
-        ask every page its name."""
-        if self._context is None:
-            return []
-        if self._tabs and self._tabs_as_of == self._tabs_changed \
-                and time.monotonic() - self._tabs_read < TABS_FRESH_SECONDS:
-            return self._tabs
-        as_of = self._tabs_changed
-        named = []
-        for page in self._context.pages[:TABS_MAX]:
-            try:
-                named.append((page, await page.title()))
-            except Exception:
-                named.append((page, ""))
-        found = []
-        for index, (page, title) in enumerate(named, 1):
-            address = "" if page.url.startswith("about:") else page.url
-            found.append({"index": index, "title": (title or address or "New tab")[:120],
-                          "address": address[:300], "active": page is self.page})
-        self._tabs, self._tabs_read, self._tabs_as_of = found, time.monotonic(), as_of
-        return found
-
     # -- files -------------------------------------------------------------
     async def download(self, n: int) -> Tuple[str, bytes]:
         """Click and keep what comes down."""
@@ -730,11 +712,17 @@ class Driver:
                 "textarea": "field", "select": "choice"}.get(tag, tag)
         return f"'{words}' ({kind})" if words else f"a {kind}"
 
+    #: The keys a member holds with another, as Playwright names them.
+    MODIFIERS = {"shift": "Shift", "control": "Control", "alt": "Alt", "meta": "Meta"}
+
     async def dispatch(self, events: List[Dict[str, Any]]) -> List[str]:
-        """What the person did on the live view, done to the page — and
-        said back in words, so a run can learn from it and the site's
-        notes can keep it. Never what they typed: a field is named, a
-        password is "the password", the characters are nobody's."""
+        """What a member did on the screen, done to the page as it came
+        (docs/7-runtime/10-what-a-run-asks-for.md: a pointer, keys, text)
+        — and said back in words, so a run can learn from it and the
+        site's notes can keep it. Never what they typed: a field is
+        named, a password is "the password", the characters are
+        nobody's. ``x`` and ``y`` are pixels of the picture, which is
+        the page's viewport."""
         page = self.page
         trail: List[str] = []
         before = page.url if page is not None else ""
@@ -747,70 +735,57 @@ class Driver:
             if page is None:
                 break
             try:
-                if kind == "tab":
-                    # The person's hand on the tabs: to one, away with
-                    # one, a new one.
-                    index = event.get("index")
-                    names = {t["index"]: t["title"] for t in await self.tabs()}
-                    named = f" '{names[int(index)]}'" if index and int(index) in names else ""
-                    try:
-                        await self.tab(str(action or ""), int(index) if index else None)
-                        trail.append({"switch": f"went to tab {index}{named}",
-                                      "close": f"closed tab {index or 'in front'}{named}",
-                                      "new": "opened a new tab"}.get(str(action), f"tab {action}"))
-                        page = self.page
-                        before = page.url if page is not None else ""
-                    except DriverError as exc:
-                        trail.append(str(exc))
-                elif kind == "navigate":
-                    url = str(event.get("url") or "")
-                    try:
-                        await self.goto(url)
-                        trail.append(f"went to {url}")
-                    except DriverError as exc:
-                        trail.append(str(exc))
-                elif kind == "mouse":
+                if kind == "pointer":
                     x, y = float(event.get("x") or 0), float(event.get("y") or 0)
+                    button = str(event.get("button") or "left")
                     if action == "move":
                         await page.mouse.move(x, y)
                     elif action == "down":
                         await page.mouse.move(x, y)
                         target = await self.describe(x, y)
-                        await page.mouse.down(button=str(event.get("button") or "left"))
+                        await page.mouse.down(button=button)
                         if target:
                             trail.append(f"clicked {target}")
                             typing_into = ""
                     elif action == "up":
-                        await page.mouse.up(button=str(event.get("button") or "left"))
+                        await page.mouse.move(x, y)
+                        await page.mouse.up(button=button)
                     elif action == "wheel":
                         await page.mouse.move(x, y)
-                        await page.mouse.wheel(float(event.get("delta_x") or 0),
-                                               float(event.get("delta_y") or 0))
+                        await page.mouse.wheel(float(event.get("delta_x") or 0), float(event.get("delta_y") or 0))
+                elif kind == "text":
+                    # Typing and pasting come whole, as text.
+                    text = str(event.get("text") or "")
+                    if not text:
+                        continue
+                    await page.keyboard.insert_text(text)
+                    if not typing_into:
+                        # Named once per burst of typing: asking the page
+                        # at every piece would slow the person's hand.
+                        typing_into = await self.describe() or "a field"
+                        trail.append("entered the password" if "(password)" in typing_into
+                                     else f"typed into {typing_into}")
                 elif kind == "key":
-                    key = str(event.get("key") or "")
+                    key = self._key(str(event.get("key") or ""))
                     if not key:
                         continue
-                    if action == "down":
-                        text = str(event.get("text") or "")
-                        if text and not event.get("modifiers"):
-                            await page.keyboard.insert_text(text)
-                            if not typing_into:
-                                # Named once per burst of typing: asking
-                                # the page on every key would slow the
-                                # person's hand for nothing.
-                                field = await self.describe() or "a field"
-                                typing_into = field
-                                trail.append("entered the password" if "(password)" in field
-                                             else f"typed into {field}")
-                        else:
-                            await page.keyboard.down(self._key(key))
-                            if key == "Enter":
-                                trail.append("pressed Enter")
-                            if key in ("Tab", "Enter"):
-                                typing_into = ""
+                    held = [self.MODIFIERS[m] for m in event.get("modifiers") or [] if m in self.MODIFIERS]
+                    if action == "down" and held:
+                        # A key with others held is pressed at once, as
+                        # one: a member may let go of them in any order.
+                        await page.keyboard.press("+".join([*held, key]))
+                        self._combined.add(key)
+                    elif action == "down":
+                        await page.keyboard.down(key)
+                        if key == "Enter":
+                            trail.append("pressed Enter")
                     elif action == "up":
-                        if not (str(event.get("text") or "") and not event.get("modifiers")):
-                            await page.keyboard.up(self._key(key))
+                        if key in self._combined:
+                            self._combined.discard(key)
+                        else:
+                            await page.keyboard.up(key)
+                    if action == "down" and key in ("Tab", "Enter"):
+                        typing_into = ""
             except Exception:
                 continue
         after = page.url if page is not None else ""

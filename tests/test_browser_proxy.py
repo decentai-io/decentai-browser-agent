@@ -1,11 +1,11 @@
 """The Browser agent behind the sandbox's way out.
 
-In the sandbox a program can neither look a name up nor open a
+In the sandbox a run can neither look a name up nor open a
 connection of its own: its one way out is a proxy, named in
 HTTPS_PROXY, with no pass. The browser is handed that proxy, and a name
 is the way out's to look up and to refuse.
 
-The way out here is the tests' own, one per program; its lookup is a
+The way out here is the tests' own, one per run; its lookup is a
 table, so the shop has a name and another name resolves inside.
 """
 
@@ -93,7 +93,7 @@ class TestTheBrowser:
             agents["browser"], "browse_screenshot", {"url": shop.url},
             chat_level=2))
         assert status == "error" and "cannot be visited" in result["error"], result
-        assert "not a host this agent declared" in result["error"]
+        assert "not a host this agent's manifest names" in result["error"]
         assert proxy.refusals >= 1
 
     def test_a_name_that_resolves_inside_is_refused_and_said(self, agents, shop, proxy):

@@ -1,6 +1,6 @@
 """The run: look, decide a few actions, act, see what changed, look
-again — with the person's cards at the moments that are theirs, the
-live view and its inspector throughout, and what was learned kept for
+again — with questions to the person at the moments that are theirs, the
+browser on the run's screen throughout, and what was learned kept for
 next time.
 
 One model call gives up to six actions. They run in order, and the run
@@ -12,14 +12,21 @@ changed, measured on the page's outline before and after.
 An action that changed nothing is not done again on the same page: a
 second try is refused and the model is told. Three actions in a row
 that changed nothing (refused or not), or a run going in circles, get
-one call at the chat's own effort to find another way; when that too
-comes to nothing, the person is offered the browser, once for a page,
-before the run gives up.
+one call at the session's own effort to find another way; when that
+too comes to nothing, the person is offered the browser, once for a
+page, before the run gives up.
+
+The screen (decentai docs/7-runtime/10-what-a-run-asks-for.md, "The
+screen") is the browser's picture: what a member does on it is done to
+the page as it arrives, and a new picture follows. A member who acts on
+it while a run works pauses the run with a question until they say
+they are done; a hand-over is the screen and a question together.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from datetime import datetime, timezone
@@ -32,91 +39,142 @@ from .brain import Brain
 from .driver import VIEWPORT, Driver, DriverError, Snapshot, changes
 from .inspector import InspectError
 from .judge import Judge
-from .live import Live
 from .memory import SiteNotes, cut
 from .policy import domain_of
 
-#: A frame this often while a browser is handed to the person and
-#: their hand is off it.
+#: A picture this often while the person's hand is off the browser
+#: they were handed.
 HANDOFF_FRAME_SECONDS = 0.35
-#: While the person drives, frames on their own clock, this often:
+#: While the person drives, pictures on their own clock, this often:
 #: their hand is never made to wait for a picture.
 HANDOFF_FRAME_MIN_SECONDS = 0.1
-#: While a run works, a frame at least this often, between the ones
+#: How long after the person last acted they count as driving: lighter
+#: pictures, and more of them.
+HAND_RECENT_SECONDS = 2.0
+#: While a run works, a picture at least this often, between the ones
 #: taken after each action.
 RUN_FRAME_SECONDS = 1.0
 #: How long the input loop waits for the person's next action before
 #: looking again at whether it should end.
 INPUT_WAIT_SECONDS = 0.05
-#: What the notes of one site may hold (the platform's limit on a plain
-#: field is a little above it).
+#: What the notes of one site may hold (a record's field holds a little
+#: more).
 NOTES_CHARS = 8000
 #: What is kept of one stretch of the person's own doing, on the notes,
 #: and how much of it the mind is told at once.
 TRAIL_NOTE_MAX = 400
 TRAIL_SHOWN = 12
+#: What a member answers when they have done what the browser needed.
+DONE, STOP = "Done", "Stop"
 
 
-async def show_frame(call, driver, image: bytes, width: int, height: int) -> None:
-    """One frame to the live view, with the tabs that are open: a
-    person who cannot see the tabs cannot tell where a click went, nor
-    close the one they do not want."""
-    await call.screen.show(image, width, height, await driver.tabs())
+class Pictures:
+    """The run's one screen, which whatever holds the browser shows: a
+    run, a watch, or both at once. A picture is sent once the one before
+    was passed on; one asked for meanwhile is taken fresh when that is
+    done, so the screen never shows an old one. The screen closes when
+    the last call that shows it is done."""
 
+    def __init__(self):
+        self.sending = False
+        self.wanted = False
+        #: the calls showing the screen now
+        self.users = 0
 
-async def drive(call, driver, until, idle_interval: float = HANDOFF_FRAME_SECONDS,
-                hear=None, may_drive=None):
-    """The person's hand on a browser: inputs go to the page the moment
-    they arrive, and frames flow on their own clock beside them — one
-    every HANDOFF_FRAME_MIN_SECONDS while they hold control, lighter
-    pictures, and one every ``idle_interval`` otherwise. Ends when
-    ``until()`` says why. ``may_drive()`` false means the person only
-    watches for now — a run holds the browser — and their input is
-    dropped rather than fed under the run's hand. Returns (why, what
-    they did in words)."""
-    trail: List[str] = []
-    stop = asyncio.Event()
-
-    async def frames() -> None:
-        while not stop.is_set():
-            taken = call.screen.taken
-            started = time.monotonic()
-            if taken:
-                # Their hand is on the browser: what the page fetches
-                # now may be their sign-in, and is never opened.
-                driver.inspector.guarded = True
-            try:
-                image = await driver.frame(fast=taken)
+    async def show(self, call, driver, fast: bool = False) -> None:
+        if self.sending:
+            self.wanted = True
+            return
+        self.sending = True
+        try:
+            while True:
+                self.wanted = False
+                if driver.page is None:
+                    return
+                image = await driver.frame(fast=fast)
                 if image and driver.page is not None:
                     size = driver.page.viewport_size
                     width, height = (size["width"], size["height"]) if size else VIEWPORT
-                    await show_frame(call, driver, image, width, height)
+                    await call.screen.show(image, width, height)
+                if not self.wanted:
+                    return
+        finally:
+            self.sending = False
+
+    async def soon(self, call, driver, fast: bool = False) -> None:
+        """A picture now, beside whatever else goes on: after what a
+        member did, they see what came of it without waiting."""
+        try:
+            await self.show(call, driver, fast=fast)
+        except Exception:
+            pass
+
+    def join(self) -> None:
+        self.users += 1
+
+    async def leave(self, call) -> None:
+        self.users = max(0, self.users - 1)
+        if self.users == 0:
+            try:
+                await call.screen.close()
             except Exception:
                 pass
-            interval = HANDOFF_FRAME_MIN_SECONDS if taken else idle_interval
+
+
+PICTURES = Pictures()
+
+
+async def drive(call, driver, until, idle_interval: float = HANDOFF_FRAME_SECONDS, may_drive=None):
+    """The person's hand on a browser: what they do on the screen goes
+    to the page the moment it arrives, and pictures flow on their own
+    clock beside it — one every HANDOFF_FRAME_MIN_SECONDS while they
+    act, lighter ones, and one every ``idle_interval`` otherwise. Ends
+    when ``until()`` says why. ``may_drive()`` false means a run holds
+    the browser now: what the person does is left for the run, which
+    pauses for them. Returns (why, what they did in words)."""
+    trail: List[str] = []
+    stop = asyncio.Event()
+    acted = [0.0]
+
+    async def frames() -> None:
+        while not stop.is_set():
+            started = time.monotonic()
+            fast = started - acted[0] < HAND_RECENT_SECONDS
+            if may_drive is None or may_drive():
+                await PICTURES.soon(call, driver, fast=fast)
+            interval = HANDOFF_FRAME_MIN_SECONDS if fast else idle_interval
             await asyncio.sleep(max(0.0, interval - (time.monotonic() - started)))
 
     pictures = asyncio.get_running_loop().create_task(frames())
     try:
         while True:
+            if may_drive is not None and not may_drive():
+                why = until()
+                if why:
+                    return why, trail
+                await asyncio.sleep(INPUT_WAIT_SECONDS * 4)
+                continue
             # What is already waiting is the person's, and reaches the
-            # page before it is asked whether they still hold it: a
-            # take, a few actions and a release can all arrive inside
-            # one of the run's steps.
+            # page before it is asked whether the drive should end.
             events = call.screen.inputs()
             if not events:
                 why = until()
                 if why:
                     return why, trail
                 events = await call.screen.wait_input(INPUT_WAIT_SECONDS)
-            if events and (may_drive is None or may_drive()):
+            if events:
+                # Taken here: a run that starts later is not paused for it.
+                call.screen.took()
+                if any(e.get("type") != "pointer" or e.get("action") != "move" for e in events):
+                    # Their hand is on the browser: what the page fetches
+                    # now may be their sign-in, and is never opened.
+                    driver.inspector.guarded = True
+                    acted[0] = time.monotonic()
                 try:
                     trail += await driver.dispatch(events)
                 except Exception:
                     pass
-            if hear is not None:
-                for text in call.screen.said():
-                    hear(text)
+                asyncio.get_running_loop().create_task(PICTURES.soon(call, driver, fast=True))
     finally:
         stop.set()
         pictures.cancel()
@@ -128,20 +186,25 @@ def now_iso() -> str:
 
 #: A watch (the browser shown on request) ends on its own after this.
 WATCH_MAX_SECONDS = 3600
-#: While the person only watches, a frame this often; taking over
-#: makes frames follow their hand (HANDOFF_FRAME_MIN_SECONDS).
+#: While the person only watches, a picture this often; acting on the
+#: screen makes pictures follow their hand (HANDOFF_FRAME_MIN_SECONDS).
 WATCH_IDLE_FRAME_SECONDS = 1.0
+#: What a watch asks, and its answers.
+WATCH_QUESTION = ("The browser is on the screen: use it as you like. Answer when you are done; "
+                  "the next run goes on from where you leave it.")
+WATCH_DONE, WATCH_QUIT = "Done", "Close the browser"
 
 
-#: A chat's browser nobody has used for this long is closed: Chromium is
-#: most of a process's memory, and a sandbox holds many processes. Where
-#: it was and what the last run did are kept, and its sign-ins are on the
-#: site's session record, so the next run opens a browser there.
+#: A session's browser nobody has used for this long is closed: Chromium
+#: is most of a run's memory. Where it was and what the last run did are
+#: kept while the run lives, and its sign-ins are on the site's session
+#: record, so the next run opens a browser there. Meanwhile the run asks
+#: its runtime to wait for it, so a follow-up finds the browser open.
 IDLE_CLOSE_SECONDS = int(os.environ.get("DECENTAI_BROWSER_IDLE_SECONDS") or 180)
 
 
 class Kept:
-    """The chat's browser, kept open between its runs: the next run
+    """The session's browser, kept open between its runs: the next run
     finds the page the last one left, and is told what that run did.
     One at a time — a second run waits its turn on the lock."""
 
@@ -155,10 +218,9 @@ class Kept:
 
 
 class Browser:
-    """The one browser of this process. A process serves one chat, so
-    nothing here is ever handed across chats; it goes when the process
-    does, which the runtime ends once the chat stops using it. Where it
-    was is kept as long as the process lives, so the next run or watch
+    """The one browser of this run. A run serves one session, so nothing
+    here is ever handed across sessions; it goes when the run does.
+    Where it was is kept as long as the run lives, so the next call
     without an address starts there after it closed."""
 
     def __init__(self):
@@ -175,14 +237,17 @@ class Browser:
             self.kept.closing = None
         return self.kept
 
-    def idle(self) -> None:
-        """No call uses the browser now: it is closed after IDLE_CLOSE_SECONDS
-        unless one does meanwhile."""
+    async def idle(self, call) -> None:
+        """No call uses the browser now: it is closed after
+        IDLE_CLOSE_SECONDS unless one does meanwhile, and the runtime is
+        asked to wait for the run as long, so the browser is there for a
+        follow-up."""
         kept = self.kept
         if kept is None or IDLE_CLOSE_SECONDS <= 0:
             return
         if kept.closing is not None:
             kept.closing.cancel()
+        program = call.program
 
         async def close() -> None:
             await asyncio.sleep(IDLE_CLOSE_SECONDS)
@@ -192,8 +257,16 @@ class Browser:
                 self.remember(kept.driver.page.url)
             self.last, self.kept = kept.last, None
             await kept.driver.stop()
+            try:
+                await program.ask("wait", {"seconds": 0})
+            except Exception:
+                pass
 
         kept.closing = asyncio.get_running_loop().create_task(close())
+        try:
+            await call.asked("wait", {"seconds": int(IDLE_CLOSE_SECONDS) + 30})
+        except Exception:
+            pass
 
     def keep(self, driver: Driver) -> Kept:
         if self.kept is None or self.kept.driver is not driver:
@@ -217,7 +290,7 @@ class BrowseTool(ToolBase):
     id = "browse"
 
     #: Actions in a row that changed nothing — done or refused — before
-    #: the model is asked, at the chat's effort, for another way.
+    #: the model is asked, at the session's effort, for another way.
     IDLE_AFTER = 3
     #: Those calls for another way, before the person is offered the
     #: browser (once for a page) or the run ends.
@@ -226,8 +299,9 @@ class BrowseTool(ToolBase):
     #: the run: the model is told each time what was wrong, and a model
     #: that cannot answer three times will not on the tenth.
     UNREADABLE_STOP = 3
-    #: Answers in a row the provider refused to give (its filter): the
-    #: same page will be refused again, so two end the run, said as that.
+    #: Answers in a row the model refused to give (its provider's
+    #: filter): the same page will be refused again, so two end the run,
+    #: said as that.
     REFUSED_STOP = 2
     #: Actions meant to change the page: what they changed is measured.
     MOVING = frozenset(("click", "type", "select", "press", "scroll", "goto", "back",
@@ -265,7 +339,7 @@ class BrowseTool(ToolBase):
             start_url = "https://" + start_url
         max_steps = int(call.inputs.get("max_steps") or 60)
 
-        # The chat's browser, if the last run left one open: the run
+        # The session's browser, if the last run left one open: the run
         # continues on its page unless sent elsewhere.
         kept = BROWSER.get()
         if kept is not None:
@@ -274,16 +348,16 @@ class BrowseTool(ToolBase):
                     return await self._run_in(call, kept.driver, goal, start_url,
                                               max_steps, continuing=True, earlier=kept.last)
                 finally:
-                    BROWSER.idle()
+                    await BROWSER.idle(call)
         if not start_url:
-            # No browser and no address: where the chat's browser was
+            # No browser and no address: where the session's browser was
             # when it last closed, if anywhere.
             start_url = BROWSER.was
             if start_url:
                 await call.progress(f"Resuming at {start_url}")
         if not start_url:
             return {"outcome": "failed", "steps": 0, "final_url": "", "records": [],
-                    "summary": "No browser is open in this chat and no "
+                    "summary": "No browser is open in this session and no "
                                "start_url was given: say where to start."}, "success"
         driver = Driver(headless=self._headless())
         try:
@@ -292,15 +366,15 @@ class BrowseTool(ToolBase):
             return await self._run_in(call, driver, goal, start_url, max_steps, continuing=False,
                                       earlier=BROWSER.last)
         finally:
-            BROWSER.idle()
+            await BROWSER.idle(call)
 
     async def _run_in(self, call, driver: Driver, goal: str, start_url: str,
                       max_steps: int, continuing: bool, earlier: str = ""):
         here = driver.page.url if continuing and driver.page is not None else ""
         domain = domain_of(start_url or here)
         brain = Brain(call)
-        # The files the person handed the run, by their paths in the
-        # program's home: what upload may put into a page.
+        # The files the person handed the run, by their ids: what upload
+        # may put into a page.
         brain.files = [str(given) for given in call.inputs.get("files") or []]
         brain.memory.earlier = earlier
         run = _Run(call, driver, brain, goal, domain, max_steps)
@@ -311,16 +385,15 @@ class BrowseTool(ToolBase):
             brain.notes, session = await asyncio.gather(run.load_notes(), run.load_session())
             if not continuing:
                 await driver.start(storage_state=session)
-            run.live.start()
+            run.showing()
             if start_url and (not continuing or domain_of(here) != domain
                               or start_url.rstrip("/") != here.rstrip("/")):
                 await call.progress(f"Opening {start_url}")
-                run.live.set(now=f"Opening {start_url}")
                 await driver.goto(start_url)
             elif continuing:
                 await call.progress(f"Continuing at {here}")
                 brain.continuing = here
-            run.live.set(read_only=await mode)
+            await mode
             outcome = await run.loop(max_steps)
         except DriverError as exc:
             outcome = {"outcome": "failed", "summary": str(exc)}
@@ -338,24 +411,16 @@ class BrowseTool(ToolBase):
 
     async def watch(self, call):
         """The browser shown on request, before anything is asked: the
-        chat's kept browser, or a fresh one at a blank page that is kept
-        from now on. Frames flow, the person's hand reaches the page,
-        and whatever they did — a sign-in above all — is the browser's
-        state for the next run. Ends when they close the panel or on its
-        own clock. Never holds the browser's lock: a run takes it
-        whenever it needs to, and the person watches until the run is
-        done."""
+        session's kept browser, or a fresh one at a blank page that is
+        kept from now on. Pictures flow, the person's hand reaches the
+        page, and whatever they did — a sign-in above all — is the
+        browser's state for the next run. Ends when they answer the
+        watch's question, or on its own clock. Never holds the browser's
+        lock: a run takes it whenever it needs to, and the person
+        watches until the run is done."""
         kept = BROWSER.get()
         if str(call.inputs.get("action") or "open") == "quit":
-            # The person closed the browser itself, not the panel: where
-            # it was is remembered, and it goes now.
-            url = kept.driver.page.url if kept is not None and kept.driver.page is not None else ""
-            if kept is not None:
-                BROWSER.remember(url)
-                await BROWSER.drop()
-                await call.progress("The browser is closed")
-            return {"outcome": "quit", "final_url": url,
-                    "summary": "The browser was closed" + (f" at {url}" if url else "") + "."}, "success"
+            return await self._quit(call, kept)
         if kept is None:
             resume = BROWSER.was
             driver = Driver(headless=self._headless())
@@ -371,9 +436,12 @@ class BrowseTool(ToolBase):
         await call.progress("Showing the browser")
         started = time.monotonic()
         opened_at = driver.page.url if driver.page is not None else ""
+        PICTURES.join()
+        await PICTURES.soon(call, driver)
+        asking = asyncio.ensure_future(call.ask(WATCH_QUESTION, choices=[WATCH_DONE, WATCH_QUIT]))
 
         def until() -> str:
-            if call.screen.closed:
+            if asking.done():
                 return "closed"
             if time.monotonic() - started > WATCH_MAX_SECONDS:
                 return "timeout"
@@ -381,15 +449,21 @@ class BrowseTool(ToolBase):
                 return "browser_closed"
             return ""
 
-        # A run of the same chat may take the browser while the person
-        # watches: the picture goes on, their hand waits until the run
-        # is done with it. A typed address goes through the same policy
-        # a run's goto obeys.
-        outcome, trail = await drive(call, driver, until, idle_interval=WATCH_IDLE_FRAME_SECONDS,
-                                     may_drive=lambda: not kept.lock.locked())
-        for line in trail:
-            if "cannot be visited" in line:
-                await call.progress(line)
+        # A run of the same session may take the browser while the person
+        # watches: the picture goes on, and what the person does then is
+        # the run's to take.
+        try:
+            outcome, trail = await drive(call, driver, until, idle_interval=WATCH_IDLE_FRAME_SECONDS,
+                                         may_drive=lambda: not kept.lock.locked())
+        finally:
+            if not asking.done():
+                asking.cancel()
+        answer = asking.result() if asking.done() and not asking.cancelled() else None
+        # A page their hand opened loads after the input that opened it
+        # was told: where they left the browser is said once at the end.
+        left_at = driver.page.url if driver.page is not None else ""
+        if trail and left_at and left_at != opened_at and f"the page became {left_at}" not in trail:
+            trail.append(f"the page became {left_at}")
         await self._note_person(call, driver, trail)
         if driver.page is not None:
             BROWSER.remember(driver.page.url)
@@ -402,30 +476,40 @@ class BrowseTool(ToolBase):
                 # another, and the next run may start at either.
                 for domain in dict.fromkeys((domain_of(driver.page.url), domain_of(opened_at))):
                     await _Run.keep_session(call, driver, domain)
-        try:
-            await call.screen.close()
-        except Exception:
-            pass
-        BROWSER.idle()
+        await PICTURES.leave(call)
+        if answer == WATCH_QUIT:
+            return await self._quit(call, BROWSER.get())
+        await BROWSER.idle(call)
         url = driver.page.url if driver.page is not None else ""
         return {"outcome": outcome, "final_url": url,
-                "summary": {"closed": "The person closed the live view.",
+                "summary": {"closed": "The person was done with the browser.",
                             "timeout": "The watch ended on its own clock.",
                             "browser_closed": "The browser closed."}.get(outcome, outcome)}, "success"
+
+    @staticmethod
+    async def _quit(call, kept: Optional[Kept]):
+        """The browser itself closed, not only the screen: where it was
+        is remembered, and it goes now."""
+        url = kept.driver.page.url if kept is not None and kept.driver.page is not None else ""
+        if kept is not None:
+            BROWSER.remember(url)
+            await BROWSER.drop()
+            await call.progress("The browser is closed")
+        return {"outcome": "quit", "final_url": url,
+                "summary": "The browser was closed" + (f" at {url}" if url else "") + "."}, "success"
 
     async def _note_person(self, call, driver: Driver, trail: List[str]) -> None:
         """What the person did in a watched browser, kept on the site's
         notes so the next run there can try it itself: the sign-in they
         did by hand is the sign-in the agent will know."""
-        lines = [t for t in trail if "cannot be visited" not in t]
         url = driver.page.url if driver.page is not None else ""
         domain = domain_of(url) if url and not url.startswith("about:") else ""
-        if not lines or not domain:
+        if not trail or not domain:
             return
         try:
             rows = await call.records.list("notes", {"domain": domain})
             notes = SiteNotes(str(rows[0]["fields"].get("notes") or "") if rows else "")
-            notes.add("person", now_iso()[:10] + ": " + "; ".join(lines)[:TRAIL_NOTE_MAX])
+            notes.add("person", now_iso()[:10] + ": " + "; ".join(trail)[:TRAIL_NOTE_MAX])
             fields = {"domain": domain, "updated_at": now_iso(),
                       "notes": notes.text()[:NOTES_CHARS]}
             if rows:
@@ -441,14 +525,14 @@ class BrowseTool(ToolBase):
 
     @staticmethod
     def _save_image(call, snapshot: Snapshot, name: str) -> str:
-        """The picture, returned to the chat as a file: its path, which the runtime makes the file's ref."""
+        """The picture, handed over as a file of the session's space: its id."""
         if not snapshot.image:
             return ""
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         return call.give(f"{name}-{stamp}.jpg", snapshot.image)
 
     async def close(self) -> None:
-        """The process ends, and the chat's browser with it."""
+        """The run ends, and the session's browser with it."""
         await BROWSER.drop()
 
 
@@ -458,8 +542,7 @@ class _Run:
     #: What one reading action may bring into the run's memory. How
     #: much of it the mind is shown at a step is the memory's budget.
     TAKEN_CHARS = 40000
-    #: What a question may hold (the standard's limit on chat text),
-    #: and each of its choices.
+    #: What a question may hold, and each of its choices.
     CARD_CHARS = 4000
     CHOICE_CHARS = 100
     #: A press that commits, approved, is shown to the judge with the
@@ -469,13 +552,16 @@ class _Run:
     #: The finish the check refuses this many times is taken anyway,
     #: said as not confirmed on the page.
     REFUSED_FINISH_MOST = 2
+    #: What a site's kept session may hold, as JSON: a record is read in
+    #: one line of at most 128 KiB, with its other fields beside it.
+    STATE_BYTES = 100 * 1024
 
     def __init__(self, call, driver: Driver, brain: Brain, goal: str, domain: str, max_steps: int = 60):
         self.call = call
         self.driver = driver
         self.brain = brain
         self.judge = Judge(brain.meter)
-        self.live = Live(call, driver, goal, max_steps)
+        self.began = time.monotonic()
         self.goal = goal
         self.domain = domain
         self.steps = 0
@@ -518,20 +604,17 @@ class _Run:
         self.browser_ms = 0
         #: notes for the model's next step
         self.notes: List[str] = []
-        #: the person's hand is on the browser, and frames follow it
+        #: the person's hand is on the browser, and pictures follow it
         self.driving = False
+        #: whether this run shows the screen
+        self.shown = False
 
     # -- what is kept between runs -----------------------------------------
     async def load_notes(self) -> SiteNotes:
         try:
+            # Each record listed is read whole: the notes are kept encrypted, in its values.
             rows = await self.call.records.list("notes", {"domain": self.domain})
-            if not rows:
-                return SiteNotes()
-            # The notes are encrypted (values) since 2.1.0, so a listing doesn't carry them: the record is read.
-            # Notes kept by an earlier version in plain keys come back in the listing.
-            listed = str(rows[0]["fields"].get("notes") or "")
-            read = await self.call.records.read("notes", rows[0]["ref"])
-            return SiteNotes(str((read.get("fields") or {}).get("notes") or listed))
+            return SiteNotes(str(rows[0]["fields"].get("notes") or "")) if rows else SiteNotes()
         except Exception:
             return SiteNotes()
 
@@ -561,7 +644,7 @@ class _Run:
             rows = await call.records.list("session", {"domain": domain})
             if not rows:
                 return None
-            state = (await call.records.read("session", rows[0]["ref"]))["fields"].get("state")
+            state = rows[0]["fields"].get("state")
             return state if isinstance(state, dict) and state.get("cookies") else None
         except Exception:
             return None
@@ -580,6 +663,13 @@ class _Run:
             state = await driver.storage_state()
             if not state.get("cookies"):
                 return
+            if len(json.dumps(state, ensure_ascii=False).encode()) > _Run.STATE_BYTES:
+                # A record is read in one line: a site's storage too large
+                # for one is left, and its cookies, which hold a sign-in,
+                # are kept alone.
+                state = {"cookies": state["cookies"], "origins": []}
+                if len(json.dumps(state, ensure_ascii=False).encode()) > _Run.STATE_BYTES:
+                    return
             rows = await call.records.list("session", {"domain": domain})
             if rows and not account:
                 account = str(rows[0]["fields"].get("account") or "")
@@ -592,21 +682,29 @@ class _Run:
         except Exception:
             pass
 
+    def showing(self) -> None:
+        """The run shows its browser on the screen from now until it ends."""
+        if not self.shown:
+            self.shown = True
+            PICTURES.join()
+
     # -- the loop ------------------------------------------------------------
     async def loop(self, max_steps: int) -> Dict[str, Any]:
-        memory, brain, live = self.brain.memory, self.brain, self.live
+        memory, brain = self.brain.memory, self.brain
         framer = asyncio.get_running_loop().create_task(self._frames())
         fresh: Optional[Snapshot] = None
         pictured = ""
         look = True
         try:
             while self.steps < max_steps:
-                # The person may speak, or take the browser, at any step.
-                for text in self.call.screen.said():
-                    brain.hear(text)
-                took = getattr(self.call.screen, "took", lambda: False)()
-                if took or self.call.screen.taken:
-                    await self.yield_to_person()
+                # The person may act on the screen at any step: the run
+                # pauses for them. A pointer that only moved, or a size,
+                # acts on nothing, and is let go.
+                waiting = self.call.screen.inputs()
+                if self.call.screen.took():
+                    ended = await self.yield_to_person(waiting)
+                    if ended is not None:
+                        return ended
                     fresh, look = None, True
                 began = time.monotonic()
                 snapshot = fresh if fresh is not None else await self.driver.snapshot()
@@ -643,35 +741,28 @@ class _Run:
                         snapshot.image = await self.driver.picture()
 
                 self.steps += 1
-                live.set(step=self.steps, status="thinking", now="Deciding what to do")
-                self._figures()
                 decision = await brain.decide(self.goal, snapshot, self.steps, max_steps, self.notes, again=again)
                 self.notes = []
-                model_ms = brain.meter.last_ms
-                live.plan(brain.plan.steps)
-                live.set(next=decision.get("next", ""), status="acting")
-                ended, fresh, look = await self.batch(decision["actions"], snapshot, model_ms)
+                ended, fresh, look = await self.batch(decision["actions"], snapshot)
                 if ended is not None:
                     return ended
-                self._figures()
             summary = f"Ran out of steps ({max_steps}) at {self.last.url if self.last else ''}."
             return {"outcome": "budget", "summary": summary}
         finally:
             framer.cancel()
 
-    async def batch(self, actions: List[Dict[str, Any]], snapshot: Snapshot,
-                    model_ms: int) -> Tuple[Optional[Dict[str, Any]], Optional[Snapshot], bool]:
+    async def batch(self, actions: List[Dict[str, Any]],
+                    snapshot: Snapshot) -> Tuple[Optional[Dict[str, Any]], Optional[Snapshot], bool]:
         """One answer's actions, in order, until one needs the model's
         eyes. (A result that ends the run, the page as the last action
         left it when that was looked at, whether the model asked for a
         picture.)"""
-        memory, live = self.brain.memory, self.live
+        memory = self.brain.memory
         before, look = snapshot, False
-        for index, action in enumerate(actions):
+        for action in actions:
             what = str(action.get("do") or "").lower()
             line = self._line(action, before)
             await self.call.progress(line)
-            live.set(now=line)
             self.unreadable = self.unreadable + 1 if what == "invalid" else 0
             self.refusals = self.refusals + 1 if what == "invalid" and action.get("refused") else 0
             if self.refusals >= BrowseTool.REFUSED_STOP:
@@ -694,19 +785,13 @@ class _Run:
                 result = ("not done: the same action changed nothing on this same page a moment ago — "
                           "do something else")
                 memory.did(line, result, "refused")
-                live.acted(len(memory.actions), what, self._target(action, before), result, "refused", 0,
-                           model_ms if index == 0 else 0)
                 return None, before, look
             began = time.monotonic()
-            verdict = ""
             try:
-                ended, result, verdict = await self.act(what, action, before)
+                ended, result = await self.act(what, action, before)
             except (DriverError, InspectError) as exc:
-                elapsed = round((time.monotonic() - began) * 1000)
-                self.browser_ms += elapsed
+                self.browser_ms += round((time.monotonic() - began) * 1000)
                 memory.did(line, f"failed: {exc}", "failed")
-                live.acted(len(memory.actions), what, self._target(action, before), f"failed: {exc}", "failed",
-                           elapsed, model_ms if index == 0 else 0)
                 self.idle += 1
                 return None, None, look
             if ended is not None:
@@ -730,13 +815,9 @@ class _Run:
             elif result is None:
                 # Refused by the person or the rules: said already.
                 state, stop, result = "refused", True, ""
-            elapsed = round((time.monotonic() - began) * 1000)
-            self.browser_ms += elapsed
+            self.browser_ms += round((time.monotonic() - began) * 1000)
             if result:
                 memory.did(line, result, state)
-            live.acted(len(memory.actions), what, self._target(action, before), result or "not done",
-                       state, elapsed, model_ms if index == 0 else 0, verdict)
-            live.send()
             if what == "look":
                 look = True
             if after is not None:
@@ -756,26 +837,9 @@ class _Run:
         carried = "|".join(str(action.get(k) or "") for k in ("text", "option", "key", "direction", "url", "query"))
         return f"{what}#{target}#{carried}#{snapshot.signature}"
 
-    @staticmethod
-    def _target(action: Dict[str, Any], snapshot: Snapshot) -> str:
-        n = int(action.get("n") or 0)
-        element = snapshot.element(n) if n else None
-        if element:
-            words = element.get("text") or element.get("label") or ""
-            return f"[{n}] {element.get('kind') or element.get('tag')} '{words}'"
-        for key in ("url", "key", "direction", "query", "question", "reason", "why"):
-            if action.get(key):
-                return str(action[key])[:160]
-        return ""
-
-    def _figures(self) -> None:
-        meter = self.brain.meter
-        self.live.count(steps=self.steps, model_calls=meter.calls, model_ms=meter.ms, browser_ms=self.browser_ms,
-                        cards=self.cards, repeats_refused=self.refused_repeats)
-
     async def _frames(self) -> None:
-        """A frame at least every RUN_FRAME_SECONDS while the run works:
-        the page moves while the model thinks."""
+        """A picture at least every RUN_FRAME_SECONDS while the run
+        works: the page moves while the model thinks."""
         while True:
             await asyncio.sleep(RUN_FRAME_SECONDS)
             try:
@@ -800,9 +864,9 @@ class _Run:
         return None if took else failed
 
     async def act(self, what: str, action: Dict[str, Any],
-                  snapshot: Snapshot) -> Tuple[Optional[Dict[str, Any]], Optional[str], str]:
+                  snapshot: Snapshot) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """One action: (a result that ends the run, what it gave — None
-        when it was not done — and the judge's verdict on it)."""
+        when it was not done)."""
         driver, memory, inspector = self.driver, self.brain.memory, self.driver.inspector
         line = self._line(action, snapshot)
         result = "ok"
@@ -812,16 +876,15 @@ class _Run:
                                               "source"):
             raise DriverError(f"there is no control [{n}] on this page now; the outline has the numbers")
 
-        verdict = ""
         focused = None
         if what == "press":
             focused = snapshot.element(await self._focused())
         if Judge.asked_for(what, action, element, focused):
-            ended, verdict, allowed = await self.judged(what, action, element, snapshot, line)
+            ended, allowed = await self.judged(what, action, element, snapshot, line)
             if ended is not None:
-                return ended, None, verdict
+                return ended, None
             if not allowed:
-                return None, None, verdict
+                return None, None
 
         if what == "click":
             await driver.click(n)
@@ -874,12 +937,7 @@ class _Run:
             lines = inspector.console()
             result = cut("\n".join(lines), self.TAKEN_CHARS) if lines else "the page logged nothing"
         elif what == "request":
-            key = self.live.pend("request", f"GET {str(action.get('url') or '')[:120]}",
-                                 str(action.get("url") or ""), state="running")
-            try:
-                got = await inspector.request(str(action.get("url") or ""))
-            finally:
-                self.live.settle(key)
+            got = await inspector.request(str(action.get("url") or ""))
             result = (f"{got['status']} {got['type']} from {got['address']}, {got['size']} characters:\n"
                       + cut(str(got["text"]), self.TAKEN_CHARS, "a narrower address gives less"))
         elif what == "extract":
@@ -895,19 +953,21 @@ class _Run:
                                                    "label": "One-time code"}]}, snapshot)
         elif what == "download":
             filename, content = await driver.download(n)
-            # Returned to the chat with the result, as the chat's file.
+            # Handed over, as a file of the session's space, and named in the result.
             self.downloads.append({"filename": filename, "file_ref": self.call.give(filename, content),
                                    "size": len(content)})
             result = f"downloaded {filename} ({len(content)} bytes); it goes to the person with the result"
         elif what == "upload":
-            # A file the person handed this run, by its path in the home.
+            # A file the person handed this run, by its id: read through
+            # the file proxy, and named as the model says the goal calls it.
             given = str(action.get("file") or "")
             if given not in self.brain.files:
                 result = f"nothing was uploaded: {given or 'no file'} is not one of FILES"
             else:
                 path = await self.call.file(given)
-                await driver.upload(n, path.name, path.read_bytes())
-                result = f"uploaded {path.name} ({path.stat().st_size} bytes)"
+                name = os.path.basename(str(action.get("name") or "").strip()) or path.name
+                await driver.upload(n, name, path.read_bytes())
+                result = f"uploaded {name} ({path.stat().st_size} bytes)"
         elif what == "ask":
             choices = [str(c)[:self.CHOICE_CHARS] for c in (action.get("choices") or [])][:8]
             question = str(action.get("question") or "Which one?")[: self.CARD_CHARS]
@@ -915,11 +975,10 @@ class _Run:
             result = f"the person answered: {answer}" if answer is not None else "nobody answered"
         elif what == "handoff":
             if not await self.handoff(str(action.get("reason") or "the page needs a person")):
-                return {"outcome": "stopped", "summary": "Stopped at a handoff the person did not complete."}, \
-                    None, ""
+                return {"outcome": "stopped", "summary": "Stopped at a handoff the person did not complete."}, None
             result = "the person handed the browser back"
         elif what == "finish":
-            return await self.finish(action, snapshot, line), None, ""
+            return await self.finish(action, snapshot, line), None
         elif what == "invalid":
             if action.get("refused"):
                 result = ("the model's provider refused to answer (its content filter): nothing was done; "
@@ -932,7 +991,7 @@ class _Run:
                           "so nothing was done: answer with the JSON object only")
         else:
             result = f"unknown action {what!r}; use one of the actions listed"
-        return None, result, verdict
+        return None, result
 
     async def finish(self, action: Dict[str, Any], snapshot: Snapshot, line: str) -> Optional[Dict[str, Any]]:
         """The run's end, as the model claims it: a "done" is checked
@@ -944,7 +1003,6 @@ class _Run:
         claimed = str(action.get("outcome") or "done")
         if claimed != "done":
             return {"outcome": "failed", "summary": summary}
-        self.live.set(status="thinking", now="Checking the page shows the goal done")
         check = await self.driver.snapshot()
         evidence = " ".join(str(action.get("evidence") or "").split())
         if len(evidence) >= 12 and evidence.lower() in " ".join(check.text.split()).lower():
@@ -974,25 +1032,19 @@ class _Run:
             return 0
 
     async def _ask(self, question: str, choices: Optional[List[str]]) -> Optional[str]:
-        """A card in the chat, counted."""
+        """A question to the members, counted."""
         self.cards += 1
-        self._figures()
-        self.live.set(status="waiting")
-        self.live.send(force=True)
-        try:
-            return await self.call.ask(question, choices=choices)
-        finally:
-            self.live.set(status="acting")
+        return await self.call.ask(question, choices=choices)
 
     # -- the guarded moments ---------------------------------------------------
     async def judged(self, what: str, action: Dict[str, Any], element: Optional[Dict[str, Any]],
-                     snapshot: Snapshot, line: str) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+                     snapshot: Snapshot, line: str) -> Tuple[Optional[Dict[str, Any]], bool]:
         """A press, judged before it lands. One that commits — or one
         that changes anything, when the person asked only to look —
-        stops for their say, on the platform's own card. Nothing else
-        approves a press: not a question the mind asked on its own, not
-        a word in an answer. (A result that ends the run, the verdict,
-        whether the press may go.)"""
+        stops for their say, on a question of the run's own: "Go ahead"
+        or "Stop". Nothing else approves a press: not a question the
+        mind asked on its own, not a word in an answer. (A result that
+        ends the run, whether the press may go.)"""
         n = int((element or {}).get("n") or 0)
         about = await self.driver.inspector.about(0 if what == "press" else n)
         if about is None and element is not None:
@@ -1013,21 +1065,19 @@ class _Run:
                 # It only confirms what the person approved a moment ago.
                 self.approvals.append(f"{words} (confirming “{committed['words']}”)")
                 self.committed = None
-            return None, found["verdict"], True
+            return None, True
         ident = f"{domain}|{what}|{words}|{((about or {}).get('form') or {}).get('action', '')}"
         if ident in self.allowed:
             self.approvals.append(f"{words} (allowed for this run)")
-            return None, found["verdict"], True
+            return None, True
         where = snapshot.url.split("?", 1)[0][:200]
         choices = ["Go ahead", "Stop"]
         if self.approved_counts.get(ident):
             # The same press, approved before on this run: the person may
             # let the rest of them through.
             choices = ["Go ahead", "Go ahead for the rest of this run", "Stop"]
-        key = self.live.pend("press", f"Press “{words}”", where, found["why"])
         answer = await self._ask(f"About to press “{words}” on {where}. {found['why']} Go ahead?"[: self.CARD_CHARS],
                                  choices)
-        self.live.settle(key)
         if answer not in ("Go ahead", "Go ahead for the rest of this run"):
             self.brain.memory.did(line, "the person did not approve it", "refused")
             # Their own Stop is said as that, and not as a run that
@@ -1037,7 +1087,7 @@ class _Run:
                      "summary": f"Stopped before pressing “{words}” on {where}, as the person asked."
                      if answer == "Stop" else
                      f"Stopped before pressing “{words}” on {where}: nobody approved it."},
-                    found["verdict"], False)
+                    False)
         self.approved_counts[ident] = self.approved_counts.get(ident, 0) + 1
         if answer == "Go ahead for the rest of this run":
             self.allowed.add(ident)
@@ -1045,13 +1095,13 @@ class _Run:
         self.brain.memory.approved.append(f"“{words}” on {where}")
         if found["verdict"] == "commits":
             self.committed = {"words": words, "why": found["why"], "domain": domain, "step": self.steps}
-        return None, found["verdict"], True
+        return None, True
 
     async def extract(self, action: Dict[str, Any], snapshot: Snapshot) -> str:
         """Code that only reads, run on a copy of the page with no way
-        out: not asked of the person — they see it in the inspector —
-        until one is seen to change the live page, after which each one
-        is asked like a script."""
+        out: not asked of the person — the run's progress says it ran,
+        and why — until one is seen to change the live page, after which
+        each one is asked like a script."""
         code = str(action.get("code") or "").strip()
         why = " ".join(str(action.get("why") or "").split())[:200]
         if not code:
@@ -1060,11 +1110,7 @@ class _Run:
             return "nothing was run: an extraction is at most 4000 characters"
         if not self.extract_trusted and not await self._allows(code, why, snapshot, reads=True):
             return "the person did not allow the extraction; do not reach for the same by another way"
-        key = self.live.pend("script", "Extract (reads a copy of the page)", code, why, state="running")
-        try:
-            found = await self.driver.inspector.extract(code)
-        finally:
-            self.live.settle(key)
+        found = await self.driver.inspector.extract(code)
         said = ""
         if found["touched"]:
             self.extract_trusted = False
@@ -1092,22 +1138,16 @@ class _Run:
             return "the person did not allow the script; do not reach for the same by another way"
         self.approvals.append(f"script: {why or code[:60]}")
         self.session_dirty = True
-        key = self.live.pend("script", "Script (acts in the page)", code, why, state="running")
-        try:
-            return "the script returned:\n" + cut(await inspector.script(code), self.TAKEN_CHARS)
-        finally:
-            self.live.settle(key)
+        return "the script returned:\n" + cut(await inspector.script(code), self.TAKEN_CHARS)
 
     async def _allows(self, code: str, why: str, snapshot: Snapshot, reads: bool = False) -> bool:
-        """The person's answer to a script, asked in the chat with the
-        code whole and the reason beside it."""
+        """The person's answer to a script, asked with the code whole and
+        the reason beside it."""
         where = snapshot.url.split("?", 1)[0][:120]
         kind = "this extraction (it reads a copy of the page)" if reads else "this script"
-        key = self.live.pend("script", "Waiting for your approval", code, why)
         answer = await self._ask(
             f"Run {kind} on {where}?\nWhy: {why or 'no reason was given'}\n\n{code}"[: self.CARD_CHARS],
             ["Run it", "Stop"])
-        self.live.settle(key)
         return answer == "Run it"
 
     def _own_fields(self, action: Dict[str, Any], snapshot: Snapshot) -> List[Dict[str, Any]]:
@@ -1135,25 +1175,21 @@ class _Run:
 
     async def login(self, action: Dict[str, Any], snapshot: Snapshot) -> str:
         """The person's own values, put into the fields the model named.
-        The site's login is asked for exactly those: what it holds it
-        hands over, what it lacks the person fills in on the platform's
-        form — once, or every time for a code. The values reach the page
-        and nothing else: not the model, not the history."""
+        The site's sign-in is asked for exactly those: what a sign-in
+        kept for the site holds is read, what none holds the members are
+        asked for — kept as a secret of the space, or, for a code, asked
+        every time and never kept. The values reach the page and nothing
+        else: not the model, not the history."""
         fields = self._own_fields(action, snapshot)
         if not fields:
             return ("nothing was filled: name the fields on this page that take the person's "
                     "own values — login {fields: [{n, name, label}]} — by their numbers")
         page = self.driver.page
-        key = self.live.pend("sign_in", f"Sign-in on {domain_of(snapshot.url)}",
-                             ", ".join(f["label"] for f in fields), "the person's own values, never shown")
-        try:
-            values = await self._values(domain_of(snapshot.url), fields)
-        finally:
-            self.live.settle(key)
+        values = await self._values(domain_of(snapshot.url), fields)
         if values is None:
             return "the person did not provide it; do not try to sign in another way"
         if self.driver.page is not page or domain_of(page.url) != domain_of(snapshot.url):
-            # The form may wait minutes: a popup or a redirect meanwhile must not be handed site A's password.
+            # The question may wait minutes: a popup or a redirect meanwhile must not be handed site A's password.
             return ("nothing was filled: the page changed while the person answered; "
                     "look at the page again and ask for the login there")
         self.account = str(values.get("username") or self.account)
@@ -1180,55 +1216,93 @@ class _Run:
                 + ("" if submit is False else " and sent the form"))
 
     async def _values(self, site: str, fields: List[Dict[str, Any]]) -> Optional[Dict[str, str]]:
-        """The person's values for these fields, from the site's login
-        (one per site, its answers by field name): those it keeps, and
-        the rest asked as its form's questions, a code every time and
-        never kept. None when the person declined."""
-        asked = {f["name"]: {"type": "secret" if f["secret"] else "text", "remember": not f["once"]}
-                 for f in fields}
-        records = self.call.records
+        """The person's values for these fields: those kept are read
+        from the site's sign-in, the rest asked; a code is asked every
+        time, as a question of its own, and never kept. None when the
+        person gave nothing."""
+        kept = [f for f in fields if not f["once"]]
+        once = [f for f in fields if f["once"]]
+        values: Dict[str, str] = {}
         try:
-            found = await records.list("logins", {"site": site})
-            if found:
-                ref = found[0]["ref"]
-                answers = (await records.read("logins", ref))["fields"].get("answers") or {}
-            else:
-                ref, answers = await records.create("logins", {"site": site, "answers": {}}), {}
-            missing = {name: question for name, question in asked.items()
-                       if not question["remember"] or "value" not in (answers.get(name) or {})}
-            if missing:
-                kept = {name: answer for name, answer in answers.items() if name not in missing}
-                # The platform answers an update with its ref, and hands back once the answers the person gave
-                # but asked not to keep (a code); what it kept is read again (seen live, 2.1.0: there is no
-                # "fields" in an update's answer).
-                updated = await records.update("logins", ref, {"answers": {**kept, **missing}})
-                answers = dict((await records.read("logins", ref)).get("fields", {}).get("answers") or {})
-                for name, value in (updated.get("once") or {}).items():
-                    answers[name] = {"value": value}
+            if kept:
+                found = await self._sign_in(site, kept)
+                if found is None:
+                    return None
+                values.update(found)
+            if once:
+                self.cards += 1
+                labels = ", ".join(f["label"] for f in once)
+                answer = await self.call.asked("question", {
+                    "text": f"{site} asks for {labels}. It is used once, and never kept.",
+                    "fields": [{"id": f["name"], "name": f["label"], "required": True,
+                                "type": "secret" if f["secret"] else "string"} for f in once]})
+                values.update({f["name"]: str(answer.get(f["name"]) or "") for f in once})
         except ResourceDenied as exc:
-            if exc.code != "refused":
+            if exc.code != "stopped":
                 raise
+            # The question was taken back: nobody answered it.
             return None
-        values = {name: str((answers.get(name) or {}).get("value") or "") for name in asked}
-        if any(not value for value in values.values()):
-            # The form came back without them: the person did not give them, so nothing is typed into the page.
+        if any(not values.get(f["name"]) for f in fields):
+            # The answer came back without them: nothing is typed into the page.
             return None
         return values
 
-    async def yield_to_person(self) -> None:
-        """The person took the browser in the live view without being
-        asked. The run waits: frames flow, their hand is fed to the
-        page, until they hand it back — then the model is told and looks
-        again at the page as they left it."""
+    async def _sign_in(self, site: str, fields: List[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+        """The values a sign-in kept for the site holds for these
+        fields: the newest that holds them all, of the account this run
+        signed in with when it knows one. With none, the members are
+        asked a question that makes one — its fields the ones this page
+        asks for, beside the site and what the run knows already — and
+        it is read once made."""
+        names = [f["name"] for f in fields]
+        records = self.call.records
+        found = await records.list("logins", {"site": site})
+        if self.account:
+            found = [r for r in found if str(r["fields"].get("username") or "") in ("", self.account)] or found
+        for record in reversed(found):
+            held = record["fields"]
+            if all(str(held.get(name) or "") for name in names):
+                return {name: str(held[name]) for name in names}
+        keys: Dict[str, str] = {"site": site}
+        asked = [{"id": "site", "name": "Site", "type": "string", "storage": "keys", "required": True}]
+        if "username" not in names and self.account:
+            # The account this run signed in with a page before: kept
+            # with the rest, and not asked again.
+            keys["username"] = self.account
+            asked.append({"id": "username", "name": "Username", "type": "string", "storage": "keys"})
+        for field in fields:
+            if field["secret"]:
+                asked.append({"id": field["name"], "name": field["label"], "type": "secret", "required": True})
+            else:
+                asked.append({"id": field["name"], "name": field["label"], "type": "string", "required": True,
+                              "storage": "keys" if field["name"] == "username" else "values"})
+        self.cards += 1
+        made = await self.call.asked("question", {
+            "text": f"Sign in to {site}",
+            "secret": {"kind": "logins", "name": site, "keys": keys},
+            "fields": asked})
+        held = (await records.read("logins", str(made["id"])))["fields"]
+        if not all(str(held.get(name) or "") for name in names):
+            return None
+        return {name: str(held[name]) for name in names}
+
+    async def yield_to_person(self, waiting: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """The person acted on the screen while the run works, without
+        being asked. The run pauses: what they did reaches the page,
+        pictures follow their hand, and they are asked to say when they
+        are done — then the model is told what they did, and looks again
+        at the page as they left it. A Stop ends the run."""
         await self.call.progress("The person took the browser")
-        self.live.set(status="waiting", now="The person has the browser")
-        self.live.send(force=True)
         self.driving = True
+        trail: List[str] = []
         try:
-            _why, trail = await drive(
-                self.call, self.driver,
-                until=lambda: "" if self.call.screen.taken else "released",
-                hear=self.brain.hear)
+            if waiting:
+                trail += await self.driver.dispatch(waiting)
+                asyncio.get_running_loop().create_task(PICTURES.soon(self.call, self.driver, fast=True))
+            answer, more = await self._while_asked(
+                "You are using the browser on the screen, so the run waits. Answer when you are done, and it "
+                "goes on from the page as you leave it.")
+            trail += more
         finally:
             self.driving = False
         self.session_dirty = True
@@ -1241,34 +1315,40 @@ class _Run:
             ("they " + "; ".join(trail[-TRAIL_SHOWN:]) + "; then handed it back — look again"
              if trail else
              "they handed it back; the page is as they left it — look again"))
+        if answer != DONE:
+            return {"outcome": "stopped_by_person" if answer == STOP else "stopped",
+                    "summary": "Stopped when the person took the browser, as they asked." if answer == STOP
+                    else "Stopped when the person took the browser: nobody said they were done."}
         await self.call.progress("The person handed the browser back")
+        return None
 
-    async def handoff(self, reason: str) -> bool:
-        """The person takes the browser over. Frames keep flowing and
-        their hand is fed to the page until they press Done."""
-        self.handoffs += 1
+    async def _while_asked(self, question: str) -> Tuple[Optional[str], List[str]]:
+        """The browser in the person's hand while a question waits for
+        their Done or Stop: (their answer, what they did in words)."""
         self.cards += 1
-        self._figures()
-        await self.call.progress(f"Handing the browser to you: {reason}")
-        self.live.set(status="waiting", now=f"Handed to you: {reason}")
-        self.live.send(force=True)
-        before = (await self.driver.snapshot()).signature
-        asking = asyncio.ensure_future(self.call.ask(
-            (f"{reason} Take over the browser in the live view, do what it needs, "
-             f"then choose Done.")[: self.CARD_CHARS], choices=["Done", "Stop"]))
-        self.driving = True
+        asking = asyncio.ensure_future(self.call.ask(question[: self.CARD_CHARS], choices=[DONE, STOP]))
         try:
-            _why, trail = await drive(
-                self.call, self.driver,
-                until=lambda: "answered" if asking.done() else "",
-                hear=self.brain.hear)
+            _why, trail = await drive(self.call, self.driver, until=lambda: "answered" if asking.done() else "")
         finally:
-            self.driving = False
             if not asking.done():
                 asking.cancel()
         answer = asking.result() if asking.done() and not asking.cancelled() else None
-        self.live.set(status="acting")
-        if answer == "Done":
+        return answer, trail
+
+    async def handoff(self, reason: str) -> bool:
+        """The person takes the browser over: the screen and a question
+        together. Pictures keep flowing and their hand reaches the page
+        until they answer Done."""
+        self.handoffs += 1
+        await self.call.progress(f"Handing the browser to you: {reason}")
+        before = (await self.driver.snapshot()).signature
+        self.driving = True
+        try:
+            answer, trail = await self._while_asked(
+                f"{reason} Please do it on the screen, and then answer.")
+        finally:
+            self.driving = False
+        if answer == DONE:
             self.session_dirty = True
             self.idle, self.agains = 0, 0
             snapshot = await self.driver.snapshot()
@@ -1292,22 +1372,21 @@ class _Run:
     def _person_did(self, trail: List[str]) -> None:
         """What the person did themselves, on the site's notes, so the
         next run tries it itself."""
-        lines = [t for t in trail if "cannot be visited" not in t]
-        if lines:
-            self.brain.notes.add("person", now_iso()[:10] + ": " + "; ".join(lines)[:TRAIL_NOTE_MAX])
+        if trail:
+            self.brain.notes.add("person", now_iso()[:10] + ": " + "; ".join(trail)[:TRAIL_NOTE_MAX])
 
-    # -- the live view -------------------------------------------------------------
+    # -- the screen ----------------------------------------------------------------------
     async def show(self) -> None:
-        """One frame to the live view, the size the browser's viewport
-        is, with the open tabs."""
-        image = await self.driver.frame()
-        if not image:
-            return
-        size = self.driver.page.viewport_size if self.driver.page else None
-        width, height = (size["width"], size["height"]) if size else VIEWPORT
-        await show_frame(self.call, self.driver, image, width, height)
+        """One picture on the screen, the size the browser's viewport is."""
+        await PICTURES.show(self.call, self.driver)
 
     # -- the end -----------------------------------------------------------------------
+    #: What the result may hold, as JSON, before its records are handed
+    #: over as a file: a call's answer is one line of at most 128 KiB.
+    RESULT_BYTES = 96 * 1024
+    #: What one telling of the table may hold: a line, with room.
+    TABLE_BYTES = 96 * 1024
+
     async def close(self, outcome: Dict[str, Any]) -> Dict[str, Any]:
         memory = self.brain.memory
         meter = self.brain.meter
@@ -1318,9 +1397,6 @@ class _Run:
             "approvals": list(self.approvals), "handoffs": self.handoffs,
             "downloads": list(self.downloads),
         }
-        self.live.set(status={"done": "done", "budget": "stopped", "stopped": "stopped",
-                              "stopped_by_person": "stopped"}.get(result["outcome"], "failed"),
-                      now=result["summary"][:200], next="")
         try:
             if self.driver.page is not None:
                 final = await self.driver.snapshot(look=True)
@@ -1337,21 +1413,58 @@ class _Run:
         result["figures"] = {"steps": self.steps, "model_calls": meter.calls, "model_ms": meter.ms,
                              "browser_ms": self.browser_ms, "cards": self.cards,
                              "repeats_refused": self.refused_repeats,
-                             "actions": len([a for a in memory.actions if a["action"] != "the person said"]),
-                             "elapsed_ms": round((time.monotonic() - self.live.began) * 1000)}
-        self._figures()
-        self.live.stop()
-        try:
-            await self.call.screen.close()
-        except Exception:
-            pass
+                             "actions": len(memory.actions),
+                             "elapsed_ms": round((time.monotonic() - self.began) * 1000)}
+        if self.shown:
+            await PICTURES.leave(self.call)
         if len(result["records"]) > 1:
-            columns = sorted({k for r in result["records"] for k in r if isinstance(r, dict)})[:8]
+            await self._tell_table(result["records"])
+        return self._fitted(result)
+
+    async def _tell_table(self, records: List[Any]) -> None:
+        """What was found, told as a table: in parts when it is long,
+        each saying which rows it holds, so no row is left out."""
+        rows = [r if isinstance(r, dict) else {"value": r} for r in records]
+        columns = sorted({k for r in rows for k in r})
+        parts: List[List[Dict[str, Any]]] = [[]]
+        size = 0
+        for row in rows:
+            length = len(json.dumps(row, ensure_ascii=False, default=str).encode())
+            if parts[-1] and size + length > self.TABLE_BYTES:
+                parts.append([])
+                size = 0
+            parts[-1].append(row)
+            size += length
+        first = 1
+        for part in parts:
+            title = "What was found" if len(parts) == 1 else \
+                f"What was found (rows {first} to {first + len(part) - 1} of {len(rows)})"
+            first += len(part)
             try:
-                await self.call.say(table={"title": "What was found", "columns": columns,
-                                           "rows": result["records"][:500]})
+                await self.call.say(table={"title": title, "columns": columns, "rows": part})
             except Exception:
                 pass
+
+    def _fitted(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """The result as one line holds it. Records too many for that are
+        handed over whole as a file, records.json, and the result holds
+        as many as fit, and says where the rest are."""
+        if len(json.dumps(result, ensure_ascii=False, default=str).encode()) <= self.RESULT_BYTES:
+            return result
+        records = result["records"]
+        file = self.call.give("records.json", json.dumps(records, ensure_ascii=False, indent=1, default=str))
+        shown: List[Any] = []
+        room = self.RESULT_BYTES - len(json.dumps({**result, "records": []}, ensure_ascii=False,
+                                                  default=str).encode()) - 2048
+        for record in records:
+            room -= len(json.dumps(record, ensure_ascii=False, default=str).encode()) + 1
+            if room < 0:
+                break
+            shown.append(record)
+        result["records"] = shown
+        result["records_file"] = file
+        result["summary"] += (f" ({len(records)} records were found: the first {len(shown)} are here, and every "
+                              f"one is in the file records.json, {file}.)")
         return result
 
     @staticmethod

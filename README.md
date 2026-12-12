@@ -1,16 +1,28 @@
 # DecentAI Browser
 
-The browser agent for DecentAI, in a catalog of its own: a real web browser, driven by the chat's model, on any
+The browser agent for DecentAI, in a source of its own: a real web browser, driven by the session's model, on any
 site. What it does and how it keeps you in charge: [agents/browser/README.md](agents/browser/README.md). It is
-written to the platform's agent standard
-([`STANDARD.md`](https://github.com/decentai-io/decentai-official-agents/blob/main/STANDARD.md)), with the same `standard` library and build as
-[DecentAI Agents](https://github.com/decentai-io/decentai-official-agents).
+written to the engine's agent standard, `decentai-v1`
+([`STANDARD.md`](https://github.com/decentai-io/decentai-official-agents/blob/main/STANDARD.md)), with the same
+`standard` library and build as [DecentAI Agents](https://github.com/decentai-io/decentai-official-agents): a
+manifest, and a run that reads and writes JSON lines on its standard input and output and passes files through a
+file proxy.
 
 ## Install it
 
-In DecentAI, an administrator adds this catalog's address as an agent source, with no credential:
-`https://raw.githubusercontent.com/decentai-io/decentai-browser-agent/main/catalog/catalog.json`. It names each
-version's programs at that version's GitHub release, and the deployment checks each by its digest.
+1. In DecentAI, a member adds this source's address as a source of agents, with no credential:
+   `https://raw.githubusercontent.com/decentai-io/decentai-browser-agent/main/catalog/catalog.json`. It names each
+   version's packages at that version's GitHub release.
+2. A member reviews the agent: its functions, levels, secrets, data, and where it connects (any host: it is a
+   browser).
+3. Install. The api node downloads its packages, checks each against its digest and size, and checks the manifest
+   whole. Nothing runs until a session first calls it.
+
+**Coming from the engine before (December 2026).** The version went from 2 to 3: the new engine speaks other lines,
+and its manifest is `decentai-v1`. Version 2 doesn't install on it. The agent's guidance is in its functions'
+descriptions. The browser is shown on the session's screen, a picture at a time, and a member's pointer and keys
+reach the page; there is no inspector and no tabs to pick. A sign-in is asked for as a question that makes a
+`logins` secret, and a file is given to a page by its id.
 
 ## Build and release
 
@@ -19,24 +31,37 @@ publish/build.sh
 gh release create v<version> catalog/browser/<version>/*.zip --title "Browser <version>"
 ```
 
-Chromium, its libraries and fonts are made first for each machine (`publish/chromium.sh`, aarch64 under
-emulation), then the program: the agent's code, the `standard` library, its pinned wheels and that Chromium, one
-zip per machine under `catalog/browser/<version>/`. Each is over 200 MB, past git's 100 MB limit on GitHub, so the
-zips stay out of git and are uploaded as the version's release; commit `catalog/catalog.json` once the release is
-up. A version once published never changes: raise it for any change. In Git Bash on Windows, set
+It exports the working tree cleanly (what git tracks or would track) and builds in Docker, on the image of the
+sandbox's base `python-3.14` (`python:3.14-slim`, Debian trixie), pinned by digest. Chromium, its libraries and fonts
+are made first for each CPU architecture, in that image (`publish/chromium.sh`, arm64 under emulation), then the
+package: a zip with `manifest.json` and `app/` at its top. `app/` holds `start.py` (what the sandbox starts:
+`python3 -I /app/start.py`), a copy of the manifest for the library, `standard/`, the agent's code under
+`agents/browser/`, its pinned wheels unpacked under `site/`, and that Chromium under `chromium/`. There is one zip
+for each architecture (`x86_64.zip`, `arm64.zip`) under `catalog/browser/<version>/`, each held to what every
+sandbox takes: 1 GiB, 2 GiB unpacked, 100,000 entries.
+
+Each is over 100 MB, past git's limit on GitHub, so the zips stay out of git and are uploaded as the version's
+release; commit `catalog/catalog.json` once the release is up. A version once published never changes: raise
+`agent_version` for any change, to the code, the manifest or `requirements.txt`. In Git Bash on Windows, set
 `MSYS_NO_PATHCONV=1` first.
 
 ## Run the tests
 
-The browser runs as its own program against a loopback shop, a real Chromium, the chat's model scripted
-([`tests/harness.py`](tests/harness.py)). The manifest is also checked with the platform's own checks where a
-checkout of the platform sits beside this one (as `decentai-engine`); the platform is closed source, so elsewhere
-those checks are skipped and the rest run.
+The browser runs as its own run, started at its first call in a home of its own, as a sandbox starts it, and spoken
+to in the engine's lines ([`tests/harness.py`](tests/harness.py)), against a loopback shop and a real Chromium: the
+session's model and its members played by the test, its files passed through a file proxy of the test's own, and
+its connections through a network proxy of the test's own. The manifest is also checked with the api node's own
+check where a checkout of the engine sits beside this one (as `decentai`); the engine is closed source, so
+elsewhere those checks are skipped and the rest run.
 
 ```bash
-docker run -d --name browser-test -v "$PWD:/w" python:3.12-slim sleep infinity
+docker run -d --name browser-test -v "$PWD:/w" python:3.14-slim sleep infinity
 docker exec browser-test sh -c '
   pip install -r /w/decentai-browser-agent/tests/requirements.txt -r /w/decentai-browser-agent/agents/browser/requirements.txt
-  python -m playwright install --with-deps --no-shell chromium
-  cd /w/decentai-browser-agent && python -m pytest tests -q -n 6 --timeout=300'
+  python -m playwright install --with-deps chromium
+  cd /w/decentai-browser-agent && python -m pytest tests -q --timeout=300'
 ```
+
+`bench/` measures the agent against real sites; it still speaks the earlier engine's API and waits to be moved.
+
+Questions: support@decentai.io.

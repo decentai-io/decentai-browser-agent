@@ -1,8 +1,8 @@
 """Where the browser may go.
 
 A browser on the runtime host can reach whatever the host can: a
-metadata service, a database on the private network, the platform
-itself. So every navigation and every request the page makes is checked
+metadata service, a database on the private network, the engine's
+own nodes. So every navigation and every request the page makes is checked
 against its address, and one to a loopback or private address is
 refused. ``DECENTAI_WEB_ALLOW_LOOPBACK=1`` is the tests' escape — a
 loopback site and nothing else — the same variable the web agents use.

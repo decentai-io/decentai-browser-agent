@@ -1,16 +1,18 @@
-"""The runtime's side of an agent's program, for the tests: the program started as a sandbox starts it, in a home of
-its own, spoken to in the standard's messages (documentation/agents.md §9 of the platform); its own calls answered by
-fakes of record.*, model and chat, held to what each function declares; its connections through a way out that
-opens only the hosts it may reach, each name found on this machine, where the stubs are.
+"""The runtime's side of an agent's run, for the tests: the program started as a sandbox starts it, in a home of its
+own, spoken to in the lines of decentai's docs/7-runtime (09-calls-and-runs.md, 10-what-a-run-asks-for.md). What the
+run asks for is answered by fakes of the session's model, its members and the agent's records; its files pass through
+a file proxy of the test's own; its connections through a network proxy that opens only the hosts it may reach, each
+name found on this host, where the stubs are.
 
-What is checked here is what an agent's code meets: its manifest, the messages, the gate's first step (declared in
-``calls``) and the runtime's limits. The platform's own gates are tested with the platform.
+What is checked here is what an agent's code meets: its manifest, the lines, and the runtime's limits. The engine's
+own checks are tested with the engine.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.server
 import ipaddress
 import itertools
 import json
@@ -20,41 +22,29 @@ import shutil
 import sys
 import tempfile
 import threading
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 import jsonschema
-import yaml
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 ROOT = REPOSITORY / "agents"
 PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
-START = ("import sys, yaml; sys.path.insert(0, {repository!r}); from standard import Program; "
-         "Program(yaml.safe_load(open({manifest!r}, encoding='utf-8'))).run()")
-LEVELS = {"record.list": 0, "record.read": 0, "record.create": 1, "record.update": 1, "record.delete": 2, "model": 0,
-          "chat": 0, "network.open": 3}
+START = ("import json, sys; sys.path.insert(0, {repository!r}); from standard import Program; "
+         "Program(json.load(open({manifest!r}, encoding='utf-8'))).run()")
 PICTURES = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"RIFF")
+MAX_LINE_BYTES = 128 * 1024
 
 
 class Refusal(Exception):
-    """A call of the program's refused or failed, as the runtime answers it: its code and its words."""
+    """An ask of the run's refused or failed, as the runtime answers it: its error and its detail."""
 
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
-
-
-def swapped(value: Any, found: dict[str, str]) -> Any:
-    """Every text equal to a key of ``found`` replaced by its value, however deep."""
-    if isinstance(value, str):
-        return found.get(value, value)
-    if isinstance(value, list):
-        return [swapped(item, found) for item in value]
-    if isinstance(value, dict):
-        return {key: swapped(item, found) for key, item in value.items()}
-    return value
 
 
 def strings(value: Any) -> set[str]:
@@ -69,7 +59,6 @@ def problem(schema: Any, value: Any) -> str:
     return "" if found is None else f"{'.'.join(map(str, found.absolute_path)) or '(root)'}: {found.message}"
 
 
-#: What the platform names by extension whatever the interpreter's table holds (shared/file_types.py).
 KNOWN_TYPES = {".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -81,19 +70,19 @@ def file_type(name: str) -> str:
     return known or mimetypes.guess_type(name)[0] or "application/octet-stream"
 
 
-# -- the way out ---------------------------------------------------------------------------------------------------
+# -- the network proxy ---------------------------------------------------------------------------------------------
 
 class Way:
-    """The way out, as the runtime runs it: a proxy per process, opening a host it declared, one network.open opened
-    for a call in flight, or one a secret it read names; each name found in ``names``, on this machine unless that
-    says otherwise, and reached only at a public address (this machine counts while ``allow_loopback``)."""
+    """The network proxy, as the runtime decides it: a proxy per run, opening a host its manifest names; each name
+    found in ``names``, on this host unless that says otherwise, and reached only at a public address (this host
+    counts while ``allow_loopback``)."""
 
     def __init__(self):
         self.web = {80, 443}
         self.names: dict[str, list[str]] = {}
         self.allow_loopback = True
         self.refusals = 0
-        #: Where a process is pointed instead of its own way out: "" for none at all.
+        #: Where a run is pointed instead of its own network proxy: "" for none at all.
         self.pointed: Optional[str] = None
         self.loop = asyncio.new_event_loop()
         self.servers: list[asyncio.AbstractServer] = []
@@ -118,16 +107,14 @@ class Way:
         return f"http://{host}:{port}"
 
     def refusal(self, agent: "Installed", host: str, port: int) -> str:
-        declared = [h for h in agent.hosts if isinstance(h, str)]
-        if "any" in declared:
+        if "any" in agent.hosts:
             return ""
-        opened = {h for call in agent.calls.values() for h in call.opened}
-        for pattern in [*declared, *opened, *agent.secret_hosts]:
+        for pattern in agent.hosts:
             name, _, wanted = pattern.partition(":")
             if (int(wanted) == port if wanted else port in self.web) and (
                     host == name or (name.startswith("*.") and host.endswith(name[1:]))):
                 return ""
-        return f"{host}:{port} is not a host this agent declared, or was opened for this call."
+        return f"{host}:{port} is not a host this agent's manifest names."
 
     def address(self, host: str) -> tuple[str, str]:
         """(the address to reach, or "", and why not)."""
@@ -183,10 +170,63 @@ class Way:
                 writer.close()
 
 
+# -- the file proxy ------------------------------------------------------------------------------------------------
+
+class FileProxy:
+    """The file proxy of one run, as the sandbox serves it at FILES_URL: a file of its chat read by its id, and a file
+    handed over, which becomes one of the chat's files."""
+
+    def __init__(self, agent: "Installed"):
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def refuse(self, error: str, detail: str):
+                body = json.dumps({"error": error, "detail": detail}).encode()
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                file = urllib.parse.unquote(self.path.removeprefix("/files/"))
+                chat = agent.chat
+                if chat is None or file not in chat.files:
+                    return self.refuse("unknown file", f"this run has no file {file}")
+                body = chat.files[file]["content"]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                asked = urlsplit(self.path)
+                name = urllib.parse.parse_qs(asked.query).get("name", [""])[0]
+                if asked.path != "/files" or not name or agent.chat is None:
+                    return self.refuse("invalid request", "a file is handed over as POST /files?name=<name>")
+                content = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.dumps({"file": agent.chat.file(name, content, handed_over=True)}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.address = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        proxy.agent = agent
+
+    def end(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
 # -- one test's place ----------------------------------------------------------------------------------------------
 
 class Place:
-    """What one test has: its loop, its way out, the programs it started."""
+    """What one test has: its loop, its network proxy, the runs it started."""
 
     current: Optional["Place"] = None
 
@@ -211,7 +251,7 @@ class Place:
 
 
 def run(awaitable: Any) -> Any:
-    """One coroutine on the test's own loop, where its programs' pipes are."""
+    """One coroutine on the test's own loop, where its runs' pipes are."""
     return Place.current.loop.run_until_complete(awaitable)
 
 
@@ -223,49 +263,51 @@ def stands_for(host: str, server: Any) -> str:
     return way_out().stands_for(host, server)
 
 
-# -- the program ---------------------------------------------------------------------------------------------------
+# -- the run -------------------------------------------------------------------------------------------------------
 
 class Called:
-    """A call of the runtime's to the program, in flight: whose chat it is, and what it opened and said."""
+    """A call open in a run: whose chat it is, and what it said."""
 
-    def __init__(self, chat: "Chat", function: dict[str, Any], call_id: str, attended: bool):
-        self.chat, self.function, self.id, self.attended = chat, function, call_id, attended
+    def __init__(self, chat: "Chat", function: dict[str, Any], number: int, attended: bool):
+        self.chat, self.function, self.id, self.attended = chat, function, number, attended
         self.done: asyncio.Future = asyncio.get_running_loop().create_future()
-        self.opened: set[str] = set()
         self.said = 0
 
 
 class Installed:
-    """One agent's program as a runtime holds it for a chat: one process, started at its first call, in its home."""
+    """One agent's run as a runtime holds it for a session: one process, started at its first call, in its home."""
 
     def __init__(self, folder: Path):
         self.folder = Path(folder)
-        self.manifest = yaml.safe_load((self.folder / "manifest.yaml").read_text(encoding="utf-8"))
-        self.agent_id = self.manifest["agent"]["id"]
-        self.hosts: list[Any] = list((self.manifest.get("network") or {}).get("hosts") or [])
-        self.secret_hosts: set[str] = set()
-        self.calls: dict[str, Called] = {}
-        self.serving: dict[str, asyncio.Task] = {}
-        self.ids = itertools.count(1)
+        self.manifest = json.loads((self.folder / "manifest.json").read_text(encoding="utf-8"))
+        self.agent_id = self.manifest["agent_id"]
+        self.hosts: list[str] = list(self.manifest.get("network_hosts") or [])
+        self.calls: dict[int, Called] = {}
+        self.serving: dict[int, asyncio.Task] = {}
+        self.numbers = itertools.count(1)
         self.home = Path(tempfile.mkdtemp(prefix=f"home-{self.agent_id}-"))
         self.process: Optional[asyncio.subprocess.Process] = None
-        self.ready: Optional[asyncio.Future] = None
+        self.chat: Optional["Chat"] = None
         self.failed = ""
         self.port = way_out().serve(self)
+        self.files = FileProxy(self)
         Place.current.installed.append(self)
 
     def function(self, function_id: str) -> Optional[dict[str, Any]]:
         return next((f for f in self.manifest["functions"] if f["id"] == function_id), None)
 
-    def resource(self, resource_id: str) -> tuple[str, dict[str, Any]]:
-        for kind in ("secrets", "data", "files"):
-            for resource in (self.manifest.get("resources") or {}).get(kind) or []:
-                if resource["id"] == resource_id:
-                    return kind, resource
-        raise Refusal("not_found", f"{self.agent_id} declares no resource {resource_id}.")
+    def kind(self, kind_id: str) -> tuple[str, dict[str, Any]]:
+        """A kind of record that the manifest declares: ("secrets" or "data", the kind)."""
+        for of in ("secrets", "data"):
+            for kind in (self.manifest.get("records") or {}).get(of) or []:
+                if kind["id"] == kind_id:
+                    return of, kind
+        raise Refusal("invalid request", f"{self.agent_id} declares no kind of record {kind_id}.")
+
+    resource = kind
 
     def declaring(self, hosts: Any) -> "Installed":
-        """As if its manifest declared these hosts: "any", or names with :<port> where the port isn't the web's."""
+        """As if its manifest named these hosts: "any", or names with :<port> where the port isn't the web's."""
         self.hosts = ["any"] if hosts == "any" else list(hosts)
         return self
 
@@ -273,92 +315,72 @@ class Installed:
         pointed = way_out().pointed
         address = f"http://127.0.0.1:{self.port}" if pointed is None else pointed
         found = {k: v for k, v in os.environ.items() if k not in PROXY_NAMES}
-        return {**found, "HOME": str(self.home), **(dict.fromkeys(PROXY_NAMES, address) if address else {})}
+        return {**found, "HOME": str(self.home), "FILES_URL": self.files.address, "NO_PROXY": "127.0.0.1,localhost",
+                **(dict.fromkeys(PROXY_NAMES, address) if address else {})}
 
     async def started(self) -> None:
         if self.process is not None:
-            return await asyncio.wait_for(asyncio.shield(self.ready), 60)
-        self.ready = asyncio.get_running_loop().create_future()
-        start = START.format(repository=str(REPOSITORY), manifest=str(self.folder / "manifest.yaml"))
+            if self.process.returncode is not None:
+                raise AssertionError(f"{self.agent_id} ended: {self.failed}")
+            return
+        start = START.format(repository=str(REPOSITORY), manifest=str(self.folder / "manifest.json"))
         self.process = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-c", start, cwd=self.home, env=self.environment(), limit=4 * 1024 * 1024,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         asyncio.ensure_future(self.read())
-        await asyncio.wait_for(asyncio.shield(self.ready), 60)
 
     async def read(self) -> None:
-        """Every message the program writes, each a line of JSON, handed where it belongs."""
+        """Every line the run writes, each a JSON object, handed where it belongs."""
         while line := await self.process.stdout.readline():
-            assert len(line) <= 1024 * 1024, f"{self.agent_id} wrote a line longer than a message may be"
-            message = json.loads(line)
-            assert set(message) <= {"_id", "body", "files"}, message
-            body = message["body"]
-            kind, data = body["type"], body.get("data") or {}
-            if kind == "ready" and not self.ready.done():
-                expected = {"agent": self.agent_id, "version": self.manifest["agent"]["version"],
-                            "functions": sorted(f["id"] for f in self.manifest["functions"])}
-                said = {**data, "functions": sorted(data.get("functions") or [])}
-                self.ready.set_result(None) if said == expected else self.ready.set_exception(
-                    AssertionError(f"its ready {said} doesn't match its manifest {expected}"))
-            elif kind == "error" and "call" not in data:
-                self.failed = str(data.get("message"))
-                if not self.ready.done():
-                    self.ready.set_exception(AssertionError(f"{self.agent_id} failed: {self.failed}"))
-            elif kind in ("result", "error") and data.get("call") in self.calls:
-                done = self.calls[data["call"]].done
-                done.done() or done.set_result(message)
-            elif kind == "call":
-                called = self.calls.get(data.get("within"))
-                self.serving[message["_id"]] = asyncio.ensure_future(self.served(called, message))
-            elif kind == "cancel" and data.get("call") in self.serving:
-                self.serving[data["call"]].cancel()
-            elif kind == "note" and data.get("call") in self.calls:
-                await self.calls[data["call"]].chat.noted(self, data)
+            assert len(line.rstrip(b"\n")) <= MAX_LINE_BYTES, f"{self.agent_id} wrote a line longer than 128 KiB"
+            said = json.loads(line)
+            assert isinstance(said, dict), said
+            if type(said.get("call")) is int:
+                assert set(said) in ({"call", "outputs"}, {"call", "error"}), said
+                if said["call"] in self.calls:
+                    done = self.calls[said["call"]].done
+                    done.done() or done.set_result(said)
+            elif type(said.get("ask")) is int and said.get("stop") is True:
+                assert set(said) == {"ask", "stop"}, said
+                if said["ask"] in self.serving:
+                    self.serving[said["ask"]].cancel()
+            elif type(said.get("ask")) is int:
+                assert set(said) <= {"ask", "for", "data"} and isinstance(said.get("for"), str), said
+                assert said["ask"] not in self.serving, f"two asks open with the number {said['ask']}"
+                self.serving[said["ask"]] = asyncio.ensure_future(self.served(said))
+            else:
+                raise AssertionError(f"{self.agent_id} wrote a line that is no answer and no ask: {said}")
         for called in self.calls.values():
-            called.done.done() or called.done.set_result(
-                {"body": {"type": "error", "data": {"code": "failed", "message": "The agent's process ended."}}})
-        if self.ready and not self.ready.done():
-            self.ready.set_exception(AssertionError(f"{self.agent_id} ended before it was ready"))
+            called.done.done() or called.done.set_result({"call": called.id, "error": "The agent's run ended."})
 
-    async def served(self, called: Optional[Called], message: dict[str, Any]) -> None:
-        """One of the program's calls, answered with its result or its error."""
+    async def served(self, said: dict[str, Any]) -> None:
+        """One ask of the run's, answered with its data or its error."""
+        number = said["ask"]
         try:
-            if called is None:
-                raise Refusal("refused", "A call is made within a call of the runtime's that is in flight.")
-            output, files = await called.chat.serve(self, called, message)
-            self.send("result", {"call": message["_id"], "output": output}, files)
+            called = next(reversed(self.calls.values()), None)
+            chat = called.chat if called else self.chat
+            if chat is None:
+                raise Refusal("invalid request", "Nothing is open for the run to ask in.")
+            data = await chat.serve(self, called, said["for"], said.get("data") or {})
+            self.send({"ask": number, "data": data})
         except Refusal as refused:
-            self.send("error", {"call": message["_id"], "code": refused.code, "message": str(refused)[:1000]})
+            self.send({"ask": number, "error": refused.code, "detail": str(refused)})
         except asyncio.CancelledError:
-            self.send("error", {"call": message["_id"], "code": "cancelled", "message": "Cancelled."})
+            pass
         finally:
-            self.serving.pop(message["_id"], None)
+            self.serving.pop(number, None)
 
-    def send(self, kind: str, data: dict[str, Any], files: Optional[list] = None, message_id: str = "") -> str:
-        message_id = message_id or f"r{next(self.ids)}"
-        message = {"_id": message_id, "body": {"type": kind, "data": data}, **({"files": files} if files else {})}
-        self.process.stdin.write((json.dumps(message) + "\n").encode())
-        return message_id
+    def send(self, line: dict[str, Any]) -> None:
+        self.process.stdin.write((json.dumps(line, ensure_ascii=False) + "\n").encode())
 
-    def handed(self, name: str, content: bytes, folder: str) -> str:
-        """A file written into the home, as the sandbox writes one in: its path there."""
-        path = PurePosixPath("in", folder, PurePosixPath(name).name)
-        (self.home / path).parent.mkdir(parents=True, exist_ok=True)
-        (self.home / path).write_bytes(content)
-        return path.as_posix()
+    async def stop(self, number: int) -> None:
+        if number in self.calls:
+            self.send({"call": number, "stop": True})
 
-    def kept(self, path: str) -> bytes:
-        """A file the program named in a message: a plain file inside its home."""
-        found = (self.home / str(path)).resolve()
-        assert found.is_file() and found.is_relative_to(self.home.resolve()) and not found.is_symlink(), path
-        return found.read_bytes()
-
-    async def cancel(self, call_id: str) -> None:
-        if call_id in self.calls:
-            self.send("cancel", {"call": call_id})
+    cancel = stop
 
     async def end(self) -> None:
-        """Its input closed, as the sandbox ends a process: 5 seconds to exit, then ended."""
+        """Its input closed, as the sandbox ends a run: 5 seconds to exit, then ended."""
         if self.process is not None and self.process.returncode is None:
             with contextlib.suppress(OSError):
                 self.process.stdin.close()
@@ -367,6 +389,7 @@ class Installed:
             except asyncio.TimeoutError:
                 self.process.kill()
                 await self.process.wait()
+        self.files.end()
         shutil.rmtree(self.home, ignore_errors=True)
 
 
@@ -375,14 +398,14 @@ class Agents(dict):
 
     def __missing__(self, agent_id: str) -> Installed:
         folder = ROOT / agent_id
-        if not (folder / "manifest.yaml").is_file():
+        if not (folder / "manifest.json").is_file():
             raise KeyError(agent_id)
         self[agent_id] = Installed(folder)
         return self[agent_id]
 
     @property
     def folders(self) -> dict[str, Path]:
-        return {path.name: path for path in sorted(ROOT.iterdir()) if (path / "manifest.yaml").is_file()}
+        return {path.name: path for path in sorted(ROOT.iterdir()) if (path / "manifest.json").is_file()}
 
     def __iter__(self):
         return iter(self.folders)
@@ -392,13 +415,18 @@ class Agents(dict):
 
 
 def probe(agent: Installed) -> list[str]:
-    """Started alone, as an install's check starts it: what is wrong with its ready, if anything."""
+    """Started alone, as a first call starts it: whether it is still there a moment later, and so found every
+    function of its manifest."""
     fresh = Installed(agent.folder)
-    try:
-        run(fresh.started())
-        return []
-    except (AssertionError, asyncio.TimeoutError) as wrong:
-        return [str(wrong) or "it said nothing within 60 seconds"]
+
+    async def tried():
+        await fresh.started()
+        try:
+            await asyncio.wait_for(fresh.process.wait(), 3)
+        except asyncio.TimeoutError:
+            return []
+        return [f"it ended at once, with status {fresh.process.returncode}"]
+    return run(tried())
 
 
 def requirements(folder: Path) -> list[str]:
@@ -410,80 +438,103 @@ def requirements(folder: Path) -> list[str]:
 # -- records -------------------------------------------------------------------------------------------------------
 
 class Records:
-    """A person's records, as the data layer keeps them: data and secrets as ``{keys, values}`` by the storage their
-    resource declares, files as their name, type and content; each under its resource's id, by ref. A secret given
-    here is its fields, or a list of them for several."""
+    """The records of a space, as the api node keeps them: each ``{keys, values}`` by the storage its kind declares,
+    under its kind's id, by id. A secret given here is its fields, or a list of them for several; a connected
+    account's are ``account`` and ``access_token``."""
 
     def __init__(self, secrets: Optional[dict[str, Any]] = None):
         self.given = dict(secrets or {})
         self.secrets: dict[str, dict[str, dict]] = {}
         self.data: dict[str, dict[str, dict]] = {}
-        self.files: dict[str, dict[str, dict]] = {}
         self.ids = itertools.count(1)
 
-    def ref(self, kind: str) -> str:
-        return f"{kind}_{next(self.ids)}"
+    def ref(self, of: str) -> str:
+        return f"{of}_{next(self.ids)}"
 
-    def kept(self, kind: str, resource: dict[str, Any]) -> dict[str, dict]:
-        """The records of one resource; secrets given at the start split as the resource declares them."""
-        if kind == "secrets" and resource["id"] in self.given:
-            given = self.given.pop(resource["id"])
+    def kept(self, of: str, kind: dict[str, Any]) -> dict[str, dict]:
+        """The records of one kind; secrets given at the start split as the kind declares them."""
+        if of == "secrets" and kind["id"] in self.given:
+            given = self.given.pop(kind["id"])
             for fields in given if isinstance(given, list) else [given]:
                 fields = dict(fields)
                 ref = str(fields.pop("ref", "") or self.ref("secret"))
-                keys, values = self.split(resource, fields, oauth=bool(resource.get("oauth")))
-                self.secrets.setdefault(resource["id"], {})[ref] = {"keys": keys, "values": values}
-        return getattr(self, kind).setdefault(resource["id"], {})
+                keys, values = self.split(kind, fields, oauth=bool(kind.get("oauth")))
+                self.secrets.setdefault(kind["id"], {})[ref] = {"keys": keys, "values": values}
+        return getattr(self, of).setdefault(kind["id"], {})
 
     @staticmethod
-    def split(resource: dict[str, Any], fields: dict[str, Any], oauth: bool = False) -> tuple[dict, dict]:
-        """Fields into keys and values as declared; checked as the data layer checks them."""
-        declared = {f["name"]: f for f in resource.get("fields") or []}
-        unknown = sorted(set(fields) - set(declared) - ({"access_token", "expires_at", "account"} if oauth else set()))
-        if unknown:
-            raise Refusal("invalid", f"No field is declared as {', '.join(unknown)}.")
+    def declared(kind: dict[str, Any], oauth: bool = False) -> dict[str, dict]:
+        found = {f["id"]: f for f in kind.get("fields") or []}
+        if oauth:
+            found = {"app": {"id": "app", "type": "string", "storage": "keys"},
+                     "account": {"id": "account", "type": "string", "storage": "keys"},
+                     "expires_at": {"id": "expires_at", "type": "string", "storage": "keys"},
+                     "access_token": {"id": "access_token", "type": "string"}, **found}
+        return found
+
+    @classmethod
+    def split(cls, kind: dict[str, Any], fields: dict[str, Any], oauth: bool = False) -> tuple[dict, dict]:
+        """Fields into keys and values as declared; checked as the api node checks them. A kind with no fields
+        keeps what it is given: its fields come with each secret."""
+        declared = cls.declared(kind, oauth)
+        if "fields" in kind or oauth:
+            unknown = sorted(set(fields) - set(declared))
+            if unknown:
+                raise Refusal("invalid request", f"No field is declared as {', '.join(unknown)}.")
         keys, values = {}, {}
         for name, value in fields.items():
-            field = declared.get(name, {"type": "string", "storage": "keys" if name == "account" else "values"})
+            field = declared.get(name, {"type": "string", "storage": "keys"})
             if value is None:
                 continue
-            kind = field["type"]
-            if (kind == "number" and (not isinstance(value, (int, float)) or isinstance(value, bool))) or (
-                    kind in ("string", "secret") and not isinstance(value, str)) or (
-                    kind == "select" and value not in (field.get("options") or [])) or (
-                    kind in ("object", "form") and not isinstance(value, dict)):
-                raise Refusal("invalid", f"{field.get('label', name)} is not a {kind} it may hold: {value!r}")
+            cls.check(field, name, value)
             (keys if field.get("storage") == "keys" else values)[name] = value
         return keys, values
 
-    def create_data(self, resource: str, keys: dict[str, Any], values: Optional[dict[str, Any]] = None) -> str:
-        """A record the person already has, for a test to start from."""
+    @staticmethod
+    def check(field: dict[str, Any], name: str, value: Any) -> None:
+        kind = field["type"]
+        if (kind == "number" and (not isinstance(value, (int, float)) or isinstance(value, bool))) or (
+                kind in ("string", "secret") and not isinstance(value, str)) or (
+                kind == "select" and value not in (field.get("options") or [])) or (
+                kind == "object" and not isinstance(value, dict)):
+            raise Refusal("invalid request", f"{field.get('name', name)} is not a {kind} it may hold: {value!r}")
+
+    @classmethod
+    def written(cls, kind: dict[str, Any], keys: dict[str, Any], values: dict[str, Any]) -> tuple[dict, dict]:
+        """A record as a run writes it: each thing where its field is kept, and of its type."""
+        declared = cls.declared(kind)
+        for where, given in (("keys", keys), ("values", values)):
+            for name, value in given.items():
+                field = declared.get(name)
+                if field is None:
+                    raise Refusal("invalid request", f"{kind['id']} has no field {name}.")
+                if field.get("storage", "values") != where:
+                    raise Refusal("invalid request", f"{name} is kept in {field.get('storage', 'values')}.")
+                cls.check(field, name, value)
+        missing = [f["id"] for f in kind.get("fields") or [] if f.get("required") and f["id"] not in {**keys, **values}]
+        if missing:
+            raise Refusal("invalid request", f"{kind['id']} must have {', '.join(missing)}.")
+        return dict(keys), dict(values)
+
+    def create_data(self, kind: str, keys: dict[str, Any], values: Optional[dict[str, Any]] = None) -> str:
+        """A record the space already has, for a test to start from."""
         ref = self.ref("data")
-        self.data.setdefault(resource, {})[ref] = {"keys": dict(keys), "values": dict(values or {})}
-        return ref
-
-    def create_file(self, resource: str, name: str, content: bytes | str) -> str:
-        """A file the person already has, for a test to start from."""
-        ref = self.ref("file")
-        data = content.encode() if isinstance(content, str) else bytes(content)
-        self.files.setdefault(resource, {})[ref] = {"name": name, "type": file_type(name), "size": len(data),
-                                                     "content": data}
+        self.data.setdefault(kind, {})[ref] = {"keys": dict(keys), "values": dict(values or {})}
         return ref
 
 
-# -- the chat ------------------------------------------------------------------------------------------------------
+# -- the session ---------------------------------------------------------------------------------------------------
 
 @dataclass
 class ChatSinks:
-    """The person and the model, as a test plays them; each None where nobody is there."""
+    """The members and the model, as a test plays them; each None where nobody is there."""
 
     llm: Optional[Callable] = None        # (messages, max_tokens, pictures) -> text, or (text, stop)
     ask: Optional[Callable] = None        # (text, choices, expects) -> the answer, or None
-    say: Optional[Callable] = None        # (inputs) -> None: chat that expects nothing
-    approve: Optional[Callable] = None    # (request) -> bool: a function above the chat's level
-    form: Optional[Callable] = None       # (resource id, fields asked) -> fields, or None: a secret left empty
-    open: Optional[Callable] = None       # (hosts, purpose, code) -> bool: network.open
-    screen: Optional[Callable] = None     # (call id, screen) -> None
+    say: Optional[Callable] = None        # (told) -> None: what a run tells the members
+    approve: Optional[Callable] = None    # (request) -> bool: a function above the session's trust
+    form: Optional[Callable] = None       # (kind id, {fields, given}) -> fields, or None: a question that makes a secret
+    screen: Optional[Callable] = None     # (call number, screen) -> None
     progress: Optional[Callable] = None   # (text) -> None
 
 
@@ -495,32 +546,30 @@ async def answered(sink: Optional[Callable], *args: Any) -> Any:
 
 
 class Chat:
-    """What stands around an agent's call in a chat: its inputs and outputs held to their schemas, its level against
-    the chat's, the files it is handed and returns, and the runtime's functions it calls."""
+    """What stands around an agent's call in a session: its inputs and outputs held to their schemas, its level
+    against the session's trust, the files of the session, and what its run asks for."""
 
     def __init__(self, provider: Optional[Records] = None, sinks: Optional[ChatSinks] = None):
         self.provider = provider if provider is not None else Records()
         self.sinks = sinks or ChatSinks()
-        #: The chat's files, by ref: those handed in and those the agents returned.
+        #: The session's files, by id: those a member gave and those the runs handed over.
         self.files: dict[str, dict[str, Any]] = {}
         self.progress: list[str] = []
         self.said: list[dict[str, Any]] = []
         self.screens: list[Any] = []
-        #: What calls showed of their own working (inspector notes), and the effort each model call asked.
         self.inspectors: list[dict[str, Any]] = []
         self.efforts: list[Optional[str]] = []
-        self.running: dict[str, Installed] = {}
         self.ids = itertools.count(1)
 
-    def file(self, name: str, content: bytes | str) -> str:
-        """A file of the chat's, as a person attaches one: its ref, which a call's inputs may name."""
-        ref = f"chatfile_{next(self.ids)}"
-        self.files[ref] = {"name": name, "content": content.encode() if isinstance(content, str) else bytes(content)}
-        return ref
+    def file(self, name: str, content: bytes | str, handed_over: bool = False) -> str:
+        """A file of the session's, as a member attaches one: its id, which a call's inputs may name."""
+        file = f"{'f' if handed_over else 'chatfile'}_{next(self.ids)}"
+        self.files[file] = {"name": name, "content": content.encode() if isinstance(content, str) else bytes(content)}
+        return file
 
     async def invoke(self, agent: Installed, function_id: str, inputs: Optional[dict[str, Any]] = None,
                      chat_level: int = 1, attended: bool = True) -> tuple[dict[str, Any], str]:
-        """The function's output and "success", or ``{error, kind?}`` and "error"."""
+        """The function's outputs and "success", or ``{error}`` and "error"."""
         inputs = dict(inputs or {})
         function = agent.function(function_id)
         if function is None:
@@ -528,218 +577,161 @@ class Chat:
         wrong = problem(function.get("inputs"), inputs)
         if wrong:
             return {"error": f"The inputs don't fit {function_id}: {wrong}", "kind": "invalid"}, "error"
-        for scope, binding in (function.get("authorization") or {}).items():
-            if binding.get("required", True) and inputs.get(binding["from_input"]) in (None, ""):
-                return {"error": f"{function_id} must be told its {scope}.", "kind": "invalid"}, "error"
         if function["level"] > chat_level and not await answered(self.sinks.approve, {
                 "agent": agent.agent_id, "function": function_id, "level": function["level"], "inputs": inputs}):
             return {"error": f"{function_id} needs level {function['level']} and was not approved.", "denied": True,
                     "kind": "refused"}, "error"
-        named = {ref: agent.handed(self.files[ref]["name"], self.files[ref]["content"], ref) for ref in self.files
-                 if ref in strings(inputs)}
+        agent.chat = self
         await agent.started()
-        called = Called(self, function, f"c{next(agent.ids)}", attended)
+        called = Called(self, function, next(agent.numbers), attended)
         agent.calls[called.id] = called
-        self.running[called.id] = agent
         try:
-            agent.send("call", {"function": function_id, "inputs": swapped(inputs, named)}, list(named.values()),
-                       called.id)
-            message = await asyncio.wait_for(called.done, int(function.get("timeout_seconds") or 60) + 60)
+            line = {"call": called.id, "function": function_id, "inputs": inputs}
+            assert len(json.dumps(line, ensure_ascii=False).encode()) <= MAX_LINE_BYTES, "a call longer than a line"
+            agent.send(line)
+            said = await asyncio.wait_for(called.done, int(function.get("timeout_seconds") or 60) + 60)
         finally:
             agent.calls.pop(called.id, None)
-            self.running.pop(called.id, None)
-        data = message["body"]["data"]
-        if message["body"]["type"] == "error":
-            return {"error": str(data.get("message")), **({"kind": data["code"]} if data.get("code") else {})}, "error"
-        made = {}
-        for path in message.get("files") or []:
-            made[path] = self.file(PurePosixPath(path).name, agent.kept(path))
-        output = swapped(data["output"], made)
+        if "error" in said:
+            return {"error": str(said["error"])}, "error"
+        output = said["outputs"]
         wrong = problem(function.get("outputs"), output)
         if wrong:
             return {"error": f"{agent.agent_id} answered outside its outputs: {wrong}", "kind": "invalid"}, "error"
         return output, "success"
 
-    async def screen_input(self, call_id: str, events: list[dict[str, Any]]) -> bool:
-        """What the person did on a call's screen, sent to its program as a note."""
-        agent = self.running.get(call_id)
+    async def screen_input(self, number: int, events: list[dict[str, Any]]) -> bool:
+        """What a member did on a run's screen, written to the run as one line."""
+        agent = next((a for a in Place.current.installed if number in a.calls), None)
         if agent is None:
             return False
         assert len(events) <= 64
-        agent.send("note", {"call": call_id, "input": events})
+        agent.send({"input": events})
         return True
 
-    async def noted(self, agent: Installed, data: dict[str, Any]) -> None:
-        assert len(data) == 2, data
-        if "progress" in data:
-            assert len(data["progress"]) <= 1000
-            self.progress.append(data["progress"])
-            await answered(self.sinks.progress, data["progress"])
-        elif "screen" in data:
-            screen = data["screen"]
-            assert screen is None or (len(screen["image"]) <= 300 * 1024 and len(screen.get("tabs") or []) <= 20)
-            self.screens.append(screen)
-            await answered(self.sinks.screen, data["call"], screen)
-        elif "inspector" in data:
-            # What the call shows of its own working beside its screen: an object, at most 128 KiB as JSON.
-            state = data["inspector"]
-            assert isinstance(state, dict) and len(json.dumps(state, default=str)) <= 128 * 1024, state
-            self.inspectors.append(state)
+    async def serve(self, agent: Installed, called: Optional[Called], asked_for: str, data: dict) -> dict:
+        """One ask of the run's, as the runtime answers it."""
+        if asked_for.startswith("records:"):
+            return await self.record(agent, asked_for.split(":", 1)[1], data)
+        doing = {"model": self.model, "tell": self.tell, "question": self.question, "progress": self.show_progress,
+                 "screen": self.screen, "wait": self.wait}.get(asked_for)
+        if doing is None:
+            raise Refusal("unknown ask", "Nothing is asked for under that name.")
+        return await doing(agent, called, data)
 
-    async def serve(self, agent: Installed, called: Called, message: dict[str, Any]) -> tuple[Any, list]:
-        """One of the program's calls, through the gate's first step: what its function declared."""
-        data = message["body"]["data"]
-        name, inputs = str(data.get("function") or ""), data.get("inputs") or {}
-        if name not in LEVELS:
-            raise Refusal("not_found", f"The runtime has no function {name}.")
-        declared = f"{name}:{inputs.get('resource')}" if name.startswith("record.") else name
-        if declared not in (called.function.get("calls") or []):
-            raise Refusal("refused", f"{agent.agent_id}.{called.function['id']} doesn't declare {declared}.")
-        files = [agent.kept(path) for path in message.get("files") or []]
-        if name.startswith("record."):
-            return await self.record(agent, called, name.split(".")[1], inputs, files)
-        return await {"model": self.model, "chat": self.chat, "network.open": self.open}[name](
-            agent, called, inputs, files)
-
-    async def record(self, agent: Installed, called: Called, operation: str, inputs: dict, files: list) -> tuple:
-        kind, resource = agent.resource(str(inputs.get("resource")))
-        kept, ref = self.provider.kept(kind, resource), str(inputs.get("ref") or "")
+    async def record(self, agent: Installed, operation: str, data: dict) -> dict:
+        of, kind = agent.kind(str(data.get("kind")))
+        kept, ref = self.provider.kept(of, kind), str(data.get("id") or "")
         if operation == "list":
-            filters = inputs.get("filters") or {}
-            found = [self.listed(kind, r, record) for r, record in kept.items()
-                     if kind == "files" or all(record["keys"].get(k) == v for k, v in filters.items())]
-            start = next((n + 1 for n, record in enumerate(found) if record["ref"] == inputs.get("after")), 0)
-            page = found[start:start + 100]
-            return {"records": page, "next": page[-1]["ref"] if len(page) == 100 else None}, []
+            assert set(data) <= {"kind", "keys", "after"}, data
+            wanted = data.get("keys") or {}
+            found = [{"id": r, "keys": dict(record["keys"])} for r, record in kept.items()
+                     if all(record["keys"].get(k) == v for k, v in wanted.items())]
+            start = next((n + 1 for n, record in enumerate(found) if record["id"] == data.get("after")), 0)
+            part = found[start:start + 100]
+            return {"records": part, "more": start + 100 < len(found)}
         if operation == "create":
-            if kind == "files":
-                assert len(files) == 1 and inputs.get("path"), "a file is created from a path named in files"
-                name = PurePosixPath(inputs["path"]).name
-                wrong = self.unfit(resource, name, len(files[0]))
-                if wrong:
-                    raise Refusal("invalid", wrong)
-                return {"ref": self.provider.create_file(resource["id"], name, files[0])}, []
-            fields = await self.filled(resource, kind, inputs.get("fields") or {}, whole=True)
-            keys, values = self.provider.split(resource, fields, oauth=bool(resource.get("oauth")))
-            ref = self.provider.ref("secret" if kind == "secrets" else "data")
+            assert set(data) <= {"kind", "keys", "values"}, data
+            if of == "secrets":
+                raise Refusal("not allowed", "A run never makes a secret: only a member does.")
+            keys, values = self.provider.written(kind, data.get("keys") or {}, data.get("values") or {})
+            ref = self.provider.ref("data")
             kept[ref] = {"keys": keys, "values": values}
-            return {"ref": ref}, []
-        if not ref and (resource.get("binding") or {}).get("cardinality") == "one" and kept:
-            ref = next(iter(kept))
+            return {"id": ref}
         if ref not in kept:
-            raise Refusal("not_found" if ref else "invalid", "No such record listing this agent." if ref
-                          else "ref names the record.")
+            raise Refusal("not found", "No such record." if ref else "`id` names the record.")
+        if operation == "read":
+            record = kept[ref]
+            fields = [*(kind.get("fields") or [])] or [{"id": name, "type": "string", "storage": where}
+                                                      for where in ("keys", "values") for name in record[where]]
+            return {"id": ref, "keys": dict(record["keys"]), "values": dict(record["values"]), "fields": fields}
         if operation == "delete":
             del kept[ref]
-            return {"deleted": True}, []
-        if operation == "update":
-            fields = await self.filled(resource, kind, inputs.get("fields") or {}, whole=False)
-            # As the platform: a form's answers the person gave but asked not to keep are handed back once, never
-            # stored; the answer is the ref (and those), not the record (agents.md §9, record.update).
-            once = {}
-            for field in resource.get("fields") or []:
-                if field["type"] == "form" and isinstance(fields.get(field["name"]), dict):
-                    for name, question in list(fields[field["name"]].items()):
-                        if isinstance(question, dict) and not question.get("remember", True) and "value" in question:
-                            once[name] = question["value"]
-                            fields[field["name"]][name] = {k: v for k, v in question.items() if k != "value"}
-            keys, values = self.provider.split(resource, {k: v for k, v in fields.items() if v is not None},
-                                               oauth=bool(resource.get("oauth")))
-            kept[ref]["keys"].update(keys)
-            kept[ref]["values"].update(values)
-            if kind != "files":
-                return {"ref": ref, **({"once": once} if once else {})}, []
-        if kind == "files":
-            file = kept[ref]
-            path = agent.handed(file["name"], file["content"], ref)
-            return {"ref": ref, "name": file["name"], "type": file["type"], "size": file["size"], "path": path}, [path]
-        fields = {**kept[ref]["keys"], **kept[ref]["values"]}
-        if kind == "secrets":
-            for host in agent.hosts:
-                if isinstance(host, dict) and host["from_secret"].startswith(f"{resource['id']}."):
-                    value = fields.get(host["from_secret"].split(".", 1)[1])
-                    agent.secret_hosts.update([str(value).lower()] if value else [])
-        return {"ref": ref, "fields": fields}, []
+            return {}
+        if operation == "change":
+            assert set(data) <= {"kind", "id", "keys", "values"}, data
+            if of == "secrets":
+                raise Refusal("not allowed", "A run never writes a secret.")
+            record = kept[ref]
+            keys, values = self.provider.written(kind, data.get("keys", record["keys"]),
+                                                 data.get("values", record["values"]))
+            kept[ref] = {"keys": keys, "values": values}
+            return {}
+        raise Refusal("unknown ask", f"records:{operation} is no ask.")
 
-    async def filled(self, resource: dict[str, Any], kind: str, fields: dict[str, Any], whole: bool) -> dict:
-        """A secret's fields, with those left empty asked of the person on its declared form: a secret field left out
-        (on create) or set to null, a form's question with no value, an account to connect. Declined: refused."""
-        if kind != "secrets":
-            return fields
-        empty = [f["name"] for f in resource.get("fields") or [] if (
-            f["type"] == "secret" and fields.get(f["name"]) is None and (whole or f["name"] in fields)) or (
-            f["type"] == "form" and isinstance(fields.get(f["name"]), dict)
-            and any("value" not in q for q in fields[f["name"]].values()))]
-        if not empty and not (whole and resource.get("oauth")):
-            return fields
-        given = await answered(self.sinks.form, resource["id"], {"fields": empty, "given": fields})
-        if not given:
-            raise Refusal("refused", "Its person declined.")
-        return {**fields, **given}
-
-    @staticmethod
-    def listed(kind: str, ref: str, record: dict[str, Any]) -> dict[str, Any]:
-        if kind == "files":
-            return {"ref": ref, "name": record["name"], "type": record["type"], "size": record["size"]}
-        return {"ref": ref, "fields": dict(record["keys"])}
-
-    @staticmethod
-    def unfit(resource: dict[str, Any], name: str, size: int) -> str:
-        constraints = resource.get("constraints") or {}
-        kind, kinds = file_type(name), constraints.get("mime_types")
-        if kinds and not any(kind == k or (k.endswith("/*") and kind.startswith(k[:-1])) for k in kinds):
-            return f"{resource['id']} takes {', '.join(kinds)}, not {kind} ({name})."
-        if constraints.get("max_size_mb") and size > constraints["max_size_mb"] * 1024 * 1024:
-            return f"{resource['id']} takes files up to {constraints['max_size_mb']} MB."
-        return ""
-
-    async def model(self, agent: Installed, called: Called, inputs: dict, files: list) -> tuple:
-        messages = inputs.get("messages") or []
-        assert all(m.get("role") in ("system", "user", "assistant") and isinstance(m.get("text"), str)
-                   for m in messages), messages
-        assert len(files) <= 16 and all(f.startswith(PICTURES) and len(f) <= 5 * 1024 * 1024 for f in files)
-        assert inputs.get("effort") in (None, "low", "medium", "high"), inputs.get("effort")
-        self.efforts.append(inputs.get("effort"))
+    async def model(self, agent: Installed, called: Optional[Called], data: dict) -> dict:
+        assert set(data) <= {"text", "files"} and isinstance(data.get("text", ""), str), data
+        files = [self.files[file]["content"] for file in data.get("files") or []]
+        assert len(files) <= 64 and all(f.startswith(PICTURES) for f in files), "a model is given pictures only"
+        self.efforts.append(None)
         if self.sinks.llm is None:
-            raise Refusal("failed", "This chat has no model.")
-        reply = await answered(self.sinks.llm, messages, inputs.get("max_tokens"), files)
+            raise Refusal("invalid request", "This session has no model.")
+        reply = await answered(self.sinks.llm, [{"role": "user", "text": data.get("text", "")}], None, files)
         text, stop = reply if isinstance(reply, tuple) else (reply, "end")
-        return {"text": str(text), "stop": stop}, []
+        if stop == "refusal" or not str(text):
+            raise Refusal("invalid request", "The model gave no text: it refused.")
+        return {"text": str(text)}
 
-    async def chat(self, agent: Installed, called: Called, inputs: dict, files: list) -> tuple:
-        assert set(inputs) <= {"text", "table", "chart", "choices", "expects"}, inputs
-        assert len(inputs.get("text") or "") <= 4000 and len(inputs.get("choices") or []) <= 8
-        assert all(len(c) <= 100 for c in inputs.get("choices") or [])
-        table = inputs.get("table")
-        assert table is None or (len(table["columns"]) <= 24 and len(table["rows"]) <= 500
-                                 and all(len(row) == len(table["columns"]) for row in table["rows"])), table
-        expects = inputs.get("expects", "nothing")
-        assert expects in ("nothing", "text", "choice", "file")
-        if expects == "nothing":
+    async def tell(self, agent: Installed, called: Optional[Called], data: dict) -> dict:
+        assert set(data) <= {"text", "files"} and (data.get("text") or data.get("files")), data
+        if called is not None:
             called.said += 1
-            if called.said > 5:
-                raise Refusal("refused", "A call says at most 5 things in the chat.")
-            self.said.append(inputs)
-            await answered(self.sinks.say, inputs)
-            return {"answer": None}, []
-        if not called.attended:
-            return {"answer": None}, []
-        answer = await answered(self.sinks.ask, inputs.get("text", ""), inputs.get("choices") or [], expects)
-        if expects == "file" and answer:
-            path = agent.handed(self.files[answer]["name"], self.files[answer]["content"], answer)
-            return {"answer": path}, [path]
-        return {"answer": answer}, []
+        self.said.append(data)
+        await answered(self.sinks.say, data)
+        return {}
 
-    async def open(self, agent: Installed, called: Called, inputs: dict, files: list) -> tuple:
-        hosts = [str(h).lower() for h in inputs.get("hosts") or []]
-        if not hosts:
-            raise Refusal("invalid", "Name the hosts to open.")
-        if not called.attended:
-            raise Refusal("refused", "Nobody is there to approve this.")
-        if not await answered(self.sinks.open, hosts, inputs.get("purpose", ""), inputs.get("code")):
-            raise Refusal("refused", "Its person declined.")
-        called.opened.update(hosts)
-        return {"hosts": hosts}, []
+    async def question(self, agent: Installed, called: Optional[Called], data: dict) -> dict:
+        assert set(data) <= {"text", "fields", "secret"} and isinstance(data.get("text"), str), data
+        if data.get("secret") is not None:
+            secret = data["secret"]
+            of, kind = agent.kind(str(secret.get("kind")))
+            assert of == "secrets", "a question makes a secret of a kind of secret"
+            asked = [f["id"] for f in kind.get("fields") or data.get("fields") or []]
+            given = await answered(self.sinks.form, kind["id"], {"fields": asked, "given": secret.get("keys") or {}})
+            if not given:
+                raise Refusal("stopped", "The question was taken back: nobody answered.")
+            fields = {**(secret.get("keys") or {}), **given}
+            keys, values = self.provider.split(kind if kind.get("fields") else {**kind, "fields": data["fields"]},
+                                               fields, oauth=bool(kind.get("oauth")))
+            ref = self.provider.ref("secret")
+            self.provider.kept(of, kind)[ref] = {"keys": keys, "values": values}
+            return {"id": ref}
+        fields = data.get("fields") or []
+        assert 1 <= len(fields) <= 50 and all(f.get("type") in ("string", "select", "select_many", "file", "secret")
+                                              for f in fields), fields
+        if called is not None and not called.attended:
+            raise Refusal("stopped", "The question was taken back: nobody is there.")
+        if len(fields) == 1:
+            field = fields[0]
+            expects = {"select": "choice", "file": "file"}.get(field["type"], "text")
+            answer = await answered(self.sinks.ask, data["text"], field.get("options") or [], expects)
+            if answer is None:
+                raise Refusal("stopped", "The question was taken back: nobody answered.")
+            return {field["id"]: answer}
+        answer = await answered(self.sinks.ask, data["text"], fields, "fields")
+        if answer is None:
+            raise Refusal("stopped", "The question was taken back: nobody answered.")
+        return dict(answer)
+
+    async def show_progress(self, agent: Installed, called: Optional[Called], data: dict) -> dict:
+        assert set(data) <= {"text"} and "\n" not in data.get("text", ""), data
+        self.progress.append(data.get("text", ""))
+        await answered(self.sinks.progress, data.get("text", ""))
+        return {}
+
+    async def screen(self, agent: Installed, called: Optional[Called], data: dict) -> dict:
+        assert set(data) <= {"file", "width", "height"}, data
+        if data.get("file") is not None:
+            picture = self.files[data["file"]]["content"]
+            assert len(picture) <= 1024 * 1024 and picture.startswith((b"\x89PNG", b"\xff\xd8\xff")), "a picture"
+            assert all(type(data.get(side)) is int and 1 <= data[side] <= 4096 for side in ("width", "height"))
+        self.screens.append(data or None)
+        await answered(self.sinks.screen, called.id if called else None, data or None)
+        return {}
+
+    async def wait(self, agent: Installed, called: Optional[Called], data: dict) -> dict:
+        assert set(data) == {"seconds"}, data
+        return {"seconds": min(int(data["seconds"]), 3600)}
 
 
 __all__ = ["Agents", "Chat", "ChatSinks", "Installed", "Place", "REPOSITORY", "ROOT", "Records", "Refusal", "Way",

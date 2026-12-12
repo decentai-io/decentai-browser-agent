@@ -1,10 +1,10 @@
 """The Browser agent as revised: a press judged by what it means, a
 run that remembers by budget, the page looked at beneath its picture,
-and the tabs in the person's sight.
+and a page a click opened in the person's sight.
 
 Run the way production runs it where a browser is needed — the agent's
-own program, a real Chromium against the loopback shop, the model
-scripted — and as plain objects where none is."""
+own run, a real Chromium against the loopback shop, the model scripted
+— and as plain objects where none is."""
 
 import asyncio
 import json
@@ -16,7 +16,7 @@ import pytest
 from tests.harness import Chat, ChatSinks, Records, run
 from tests.browser_site import VISITOR
 from tests.test_browser import (  # noqa: F401  (shop is a fixture)
-    Person, Shopper, _progress, browse, make, run, shop)
+    HANDED, Person, Shopper, _progress, asked_of, browse, make, shop)
 
 
 class Scripted(Shopper):
@@ -30,7 +30,7 @@ class Scripted(Shopper):
         self.steps = list(steps)
 
     async def __call__(self, messages, max_tokens=None, pictures=None):
-        text = messages[-1]["text"]
+        text = asked_of(messages)
         if not text.startswith("STEP "):
             return await super().__call__(messages, max_tokens=max_tokens, pictures=pictures)
         self.prompts.append("\n\n".join(m["text"] for m in messages))
@@ -174,7 +174,7 @@ class TestTheJudge:
 
 class TestStuck:
     #: Six presses of a control that does nothing: the first changes
-    #: nothing and the next two are refused; the call at the chat's
+    #: nothing and the next two are refused; the call at the session's
     #: effort finds no other way (three more, refused), and the person
     #: is offered the browser.
     STILL = [{"do": "click", "n": 1, "effect": "looks"}] * 6 + [
@@ -184,7 +184,7 @@ class TestStuck:
     def test_a_run_that_is_stuck_offers_the_browser_before_it_gives_up(self, agents, shop):
         """Actions that changed nothing are not done again on the same
         page: the second try is refused. Three in a row get one call at
-        the chat's own effort, with a picture, to find another way; when
+        the session's own effort, with a picture, to find another way; when
         that comes to nothing too, the person is offered the browser —
         what stops a script is often a thing a person sees at a glance —
         and the run goes on from where they left it."""
@@ -192,12 +192,12 @@ class TestStuck:
         result, status = browse(agents, executor, "Get past this page", shop.url + "/still")
         assert status == "success", result
         assert result["handoffs"] == 1 and result["summary"] == "Handed back: True"
-        [offer] = [q for q in person.asked if "Take over" in q]
+        [offer] = [q for q in person.asked if HANDED in q]
         assert "changed nothing" in offer
         assert result["figures"]["repeats_refused"] == 5
         again = [p for p in mind.prompts if "the way you were going is not working" in p]
         assert len(again) == 1
-        assert None in executor.efforts, "finding another way thinks at the chat's own effort"
+        assert None in executor.efforts, "finding another way thinks at the session's own effort"
         assert any("not done: the same action changed nothing" in p for p in mind.prompts)
 
     def test_declined_it_ends_as_it_always_did(self, agents, shop):
@@ -239,7 +239,7 @@ class TestWhatItRemembers:
 
     def test_the_ledger_keeps_facts_and_hands_them_on(self):
         """Pages visited and presses approved are kept by the code, never
-        summarised away; a run tells the next one in its chat what it
+        summarised away; a run tells the next one in its session what it
         did."""
         from agents.browser.tools.memory import WorkingMemory
 
@@ -358,7 +358,7 @@ class TestLookingBeneath:
 
     def test_a_script_runs_only_when_the_person_allows_it(self, agents, shop):
         """A script can do whatever the person can do on the site, so
-        each one is theirs to allow, asked in the chat: the code whole,
+        each one is theirs to allow, asked as a question: the code whole,
         its reason, and the page it runs on. Allowed, its answer comes
         back; refused, or with nobody to answer, it never ran."""
         code = ("await fetch('/add', {method: 'POST', body: new URLSearchParams({id: 'd20'})});\n"
@@ -412,8 +412,6 @@ class TestLookingBeneath:
         run.call = Call()
         run.cards, run.steps, run.browser_ms, run.refused_repeats = 0, 0, 0, 0
         run.brain = SimpleNamespace(meter=SimpleNamespace(calls=0, ms=0))
-        run.live = SimpleNamespace(pend=lambda *a, **k: "s1", settle=lambda *a, **k: None,
-                                   set=lambda **k: None, send=lambda **k: None, count=lambda **k: None)
         page = SimpleNamespace(url="https://shop.example.com/catalog?page=2")
         allowed = asyncio.run(run._allows("return 1;", "To count", page))
         refused = asyncio.run(run._allows("return 1;", "To count", page))
@@ -447,13 +445,12 @@ class TestLookingBeneath:
         assert not same_site("https://www.example.com/", "not an address")
 
 
-class TestTheTabs:
-    def test_a_page_a_click_opened_is_in_front_and_the_tabs_are_the_persons(self, shop):
+class TestANewTab:
+    def test_a_page_a_click_opened_is_in_front(self, shop):
         """A link that opens in a new tab opened it behind the page the
         person was shown, and they saw nothing happen. What a click
-        opened comes to the front, the open tabs are told with every
-        frame, and the person's hand goes to one, closes one, opens
-        one."""
+        opened comes to the front: it is the page the run reads, and the
+        picture on the screen."""
         pytest.importorskip("playwright")
         from agents.browser.tools.driver import Driver
 
@@ -465,26 +462,12 @@ class TestTheTabs:
                 snapshot = await driver.snapshot()
                 link = next(e for e in snapshot.elements if "new tab" in e["text"])
                 await driver.click(link["n"])
-                opened = [(t["index"], t["title"], t["active"]) for t in await driver.tabs()]
-                front = driver.page.url
-                trail = await driver.dispatch([{"type": "tab", "action": "switch", "index": 1}])
-                back = driver.page.url
-                trail += await driver.dispatch([{"type": "tab", "action": "close", "index": 2}])
-                left = [(t["index"], t["title"], t["active"]) for t in await driver.tabs()]
-                trail += await driver.dispatch([{"type": "tab", "action": "close", "index": 1}])
-                trail += await driver.dispatch([{"type": "tab", "action": "new"}])
-                return opened, front, back, left, trail, len(await driver.tabs())
+                return driver.page.url, await driver.page.title()
             finally:
                 await driver.stop()
 
-        opened, front, back, left, trail, at_the_end = run(scenario())
-        assert opened == [(1, "Catalog — Sidra Fitness", False), (2, "Terms — Sidra Fitness", True)]
-        assert front.endswith("/terms") and back.endswith("/catalog")
-        assert left == [(1, "Catalog — Sidra Fitness", True)]
-        assert trail == ["went to tab 1 'Catalog — Sidra Fitness'",
-                         "closed tab 2 'Terms — Sidra Fitness'",
-                         "the last tab stays open", "opened a new tab"]
-        assert at_the_end == 2
+        front, title = run(scenario())
+        assert front.endswith("/terms") and title == "Terms — Sidra Fitness"
 
 
 class TestTheLoop:
@@ -506,14 +489,13 @@ class TestTheLoop:
         assert status == "success", result
         assert result["steps"] == 2 and [r["name"] for r in result["records"]] == ["the front page"]
         assert "'Shop' → the address is now " + shop.url in result["summary"]
-        # What each action did is in the inspector, with what it changed.
-        [click] = [a for a in executor.inspectors[-1]["actions"] if a["do"] == "click"]
-        assert click["state"] == "ok" and shop.url in click["result"] and click["ms"] >= 0
+        # Each action was shown as the run's progress as it ran.
+        assert any(line.startswith("click [") and "'Shop'" in line for line in executor.progress)
 
     def test_an_extraction_reads_a_copy_of_the_page_without_asking(self, agents, shop):
         """Code that only reads runs on a copy of the page, in a world of
         its own, with no way to the network or the site's cookies: it is
-        not asked of the person, who sees it in the inspector."""
+        not asked of the person, who sees it as the run's progress."""
         listed = "return [...document.querySelectorAll('#list li')].map((li) => li.textContent);"
         reach = ("const out = [];\n"
                  "try { await fetch('/api/items?under=50'); out.push('fetched'); } catch (e) { out.push('no fetch'); }\n"
@@ -552,7 +534,7 @@ class TestTheLoop:
 
         (first, _), (again, _) = run(scenario())
         assert first["outcome"] == "done" and again["outcome"] == "done", (first, again)
-        told = [p for p in mind.prompts if "THE EARLIER RUN IN THIS CHAT" in p]
+        told = [p for p in mind.prompts if "THE EARLIER RUN IN THIS SESSION" in p]
         assert told and "Goal: Put the dumbbell under 500" in told[0] and "Outcome: done" in told[0]
 
     def test_a_control_known_only_by_its_pointer_is_in_the_outline(self, agents, shop):
@@ -594,6 +576,9 @@ class TestTheLoop:
         assert result["figures"]["model_calls"] == 3  # the look-only check, the step, the site notes
 
     def test_a_browser_nobody_uses_is_closed_and_where_it_was_kept(self, monkeypatch):
+        """Between calls the run asks its runtime to wait for it as long
+        as the browser is kept; a browser nobody used meanwhile is
+        closed, and the run says it needs no more waiting."""
         from agents.browser.tools import browse_tool
 
         class Driver:
@@ -605,18 +590,32 @@ class TestTheLoop:
             async def stop(self):
                 Driver.stopped = True
 
+        waits = []
+
+        class Program:
+            async def ask(self, asked_for, data):
+                waits.append((asked_for, data))
+                return {}
+
+        class Call:
+            program = Program()
+
+            async def asked(self, asked_for, data):
+                return await self.program.ask(asked_for, data)
+
         async def scenario():
             monkeypatch.setattr(browse_tool, "IDLE_CLOSE_SECONDS", 0.05)
             browser = browse_tool.Browser()
             kept = browser.keep(Driver())
             kept.last = "Goal: order it"
-            browser.idle()
+            await browser.idle(Call())
             assert browser.get() is kept, "a call in time keeps it"
-            browser.idle()
+            await browser.idle(Call())
             await asyncio.sleep(0.2)
             return browser
 
         browser = run(scenario())
         assert Driver.stopped and browser.kept is None
         assert browser.was == "https://shop.example/basket" and browser.last == "Goal: order it"
+        assert waits == [("wait", {"seconds": 30}), ("wait", {"seconds": 30}), ("wait", {"seconds": 0})]
 

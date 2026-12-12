@@ -1,0 +1,346 @@
+{
+  "schema": "decentai-v1",
+  "sandbox_bases": [
+    "python-3.14"
+  ],
+  "start_command": [
+    "python3",
+    "-I",
+    "/app/start.py"
+  ],
+  "agent_id": "browser",
+  "agent_name": "Browser",
+  "agent_version": "3.0.0",
+  "agent_description": "Drives a real web browser on any site, for what no other agent covers: prefer a dedicated agent when one is installed for the site. It goes somewhere and finds, reads, compares, fills in, buys or signs in, and reads a page as a person would see it. The members watch the browser on the screen, and may be asked to take it over when a site wants a person. Sign-ins are the agent's to ask for: it asks for what a site's sign-in needs once, and keeps it as a secret of the space; a one-time code is asked every time and never kept. Never ask a member for a password in words. Anything that can't be taken back (paying, ordering, sending, deleting, publishing) stops and asks a member first, and so does any change at all when they asked only to look, and any script it wants to run in the page.",
+  "network_hosts": [
+    "any"
+  ],
+  "memory_mib": 1024,
+  "cpu": 1,
+  "pids": 256,
+  "functions": [
+    {
+      "id": "browse_run",
+      "name": "Run",
+      "description": "Does what the goal says in a real browser: looks at the page, acts, looks again, up to max_steps. For anything on a website. Give the goal in the member's own words, and start_url to begin or go elsewhere; without it, a follow-up goes on from the page the last call left, as the browser stays open. When they asked only to look, say so in the goal. For data a site holds as a list (tickets, orders, rows), say in the goal what is wanted of every row: it reads what the page fetched rather than the screen. files: the ids of files a page must take. Returns the outcome (done, stopped, stopped_by_person when a member answered Stop, failed, budget), a summary, the records found (also told as a table when there are several), the steps, the final address, a screenshot (file_ref), the downloads, what was approved, how often it handed the browser over, and its figures. Tell the members what was approved, and say when it handed the browser over. On budget it ran out of steps: offer to go on with a narrower goal.",
+      "level": 1,
+      "timeout_seconds": 1800,
+      "inputs": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "goal"
+        ],
+        "properties": {
+          "goal": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 4000
+          },
+          "start_url": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 2000
+          },
+          "max_steps": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 60
+          },
+          "files": {
+            "type": "array",
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "description": "a file's id"
+            },
+            "description": "The files a page must take (an upload), each by its id."
+          }
+        }
+      },
+      "outputs": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "summary",
+          "steps",
+          "final_url",
+          "records"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "done",
+              "stopped",
+              "stopped_by_person",
+              "failed",
+              "budget"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "steps": {
+            "type": "integer"
+          },
+          "final_url": {
+            "type": "string"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "approvals": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "handoffs": {
+            "type": "integer"
+          },
+          "file_ref": {
+            "type": "string",
+            "description": "The id of a picture of the final page."
+          },
+          "downloads": {
+            "type": "array",
+            "description": "The files it downloaded, each handed over.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "filename": {
+                  "type": "string"
+                },
+                "file_ref": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "figures": {
+            "type": "object"
+          },
+          "files": {
+            "type": "array",
+            "description": "The files it handed over, each shared with the space.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "records_file": {
+            "type": "string",
+            "description": "When the records are too many for the result: the id of records.json, which holds every one of them."
+          }
+        }
+      }
+    },
+    {
+      "id": "browse_watch",
+      "name": "Watch",
+      "description": "Shows this session's browser on the screen before anything is asked of it: the page the last call left, or a blank page. A member uses it there (signs in, goes somewhere) and answers when done, and the next run goes on from there. What they did is kept on the site's notes, in words, never what they typed, and a sign-in they did is kept as the site's session. Call it when a member wants to see the browser or use it themselves, to sign in by hand say; it is not a step in a task. With action \"quit\" the browser is closed, and where it was is remembered while the run lasts.",
+      "level": 0,
+      "timeout_seconds": 3600,
+      "inputs": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "open",
+              "quit"
+            ],
+            "default": "open"
+          }
+        }
+      },
+      "outputs": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "final_url",
+          "summary"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "closed",
+              "timeout",
+              "browser_closed",
+              "quit"
+            ]
+          },
+          "final_url": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "description": "The files it handed over, each shared with the space.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "browse_screenshot",
+      "name": "Screenshot",
+      "description": "A picture of one page, handed over as a file (file_ref is its id), with its title and the address it ended at. It only looks: nothing is clicked, nothing is read for the members, nothing is shown on the screen. Only when a member asks for a screenshot of an address; anything else about a site is browse_run.",
+      "level": 0,
+      "timeout_seconds": 120,
+      "inputs": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 2000
+          }
+        }
+      },
+      "outputs": {
+        "type": "object",
+        "required": [
+          "file_ref",
+          "title",
+          "final_url"
+        ],
+        "properties": {
+          "file_ref": {
+            "type": "string",
+            "description": "The picture's file id."
+          },
+          "title": {
+            "type": "string"
+          },
+          "final_url": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "description": "The files it handed over, each shared with the space.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "records": {
+    "secrets": [
+      {
+        "id": "logins",
+        "name": "Sign-ins",
+        "description": "What a site's sign-in asks for (an email, a password, a company number), kept under the site's name and asked once. A one-time code is asked every time and never kept."
+      }
+    ],
+    "data": [
+      {
+        "id": "session",
+        "name": "Browser Session",
+        "description": "A site's cookies after a sign-in, so the next run skips the form. Kept encrypted; found by the site's domain and the account.",
+        "fields": [
+          {
+            "id": "domain",
+            "type": "string",
+            "name": "Domain",
+            "storage": "keys",
+            "required": true
+          },
+          {
+            "id": "account",
+            "type": "string",
+            "name": "Account",
+            "storage": "keys"
+          },
+          {
+            "id": "saved_at",
+            "type": "string",
+            "name": "Saved At",
+            "storage": "keys",
+            "required": true
+          },
+          {
+            "id": "state",
+            "type": "object",
+            "name": "State",
+            "required": true
+          }
+        ]
+      },
+      {
+        "id": "notes",
+        "name": "Site Notes",
+        "description": "What the agent learned about a site — where the basket is, how the search works, which filters exist — read before the next run there.",
+        "fields": [
+          {
+            "id": "domain",
+            "type": "string",
+            "name": "Domain",
+            "storage": "keys",
+            "required": true
+          },
+          {
+            "id": "updated_at",
+            "type": "string",
+            "name": "Updated At",
+            "storage": "keys",
+            "required": true
+          },
+          {
+            "id": "notes",
+            "type": "string",
+            "name": "Notes",
+            "storage": "values",
+            "required": true
+          }
+        ],
+        "user_access": [
+          "update"
+        ]
+      }
+    ]
+  }
+}
