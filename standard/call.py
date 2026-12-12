@@ -5,6 +5,7 @@ files through the file proxy (docs/4-agent/03-how-a-run-talks.md)."""
 from __future__ import annotations
 
 import asyncio
+import email.message
 import json
 import os
 import urllib.error
@@ -17,7 +18,7 @@ from typing import Any
 
 from .agent import ResourceDenied
 
-#: How a file's first bytes say what it is: the file proxy gives a run a file's bytes, and not its name.
+#: How a file's first bytes say what it is, for a file that comes with no name.
 BEGINNINGS = ((b"%PDF", "pdf"), (b"\x89PNG", "png"), (b"\xff\xd8\xff", "jpg"), (b"GIF8", "gif"),
               (b"RIFF", "webp"), (b"PK\x03\x04", "zip"), (b"\xd0\xcf\x11\xe0", "doc"), (b"{", "json"),
               (b"[", "json"), (b"<?xml", "xml"), (b"<!DOCTYPE html", "html"), (b"<html", "html"))
@@ -27,14 +28,10 @@ OFFICE = (("word/", "docx"), ("xl/", "xlsx"), ("ppt/", "pptx"))
 
 class Said(str):
     """The model's words, with why it stopped: ``stop`` is end, or refusal (``refused``: the runtime gave no words,
-    and ``why`` says why). ``cut`` is never true here: the runtime gives a run the model's whole text."""
+    and ``why`` says why). The runtime gives a run the model's whole text, so an answer is never cut short."""
 
     stop = "end"
     why = ""
-
-    @property
-    def cut(self) -> bool:
-        return False
 
     @property
     def refused(self) -> bool:
@@ -50,17 +47,26 @@ class Files:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def read(self, file: str) -> bytes:
+        return self.fetch(file)[0]
+
+    def fetch(self, file: str) -> tuple[bytes, str, str]:
+        """A file by its id: its bytes, its name and its type, as the file proxy says them. A name or a type that
+        wasn't said is ""."""
         try:
             with self.opener.open(f"{self.address}/files/{urllib.parse.quote(file, safe='')}", timeout=600) as got:
                 data = got.read()
                 length = got.headers.get("Content-Length")
+                said = email.message.Message()
+                said["Content-Disposition"] = got.headers.get("Content-Disposition") or ""
+                name = PurePosixPath(said.get_filename() or "").name
+                kind = (got.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         except urllib.error.HTTPError as refused:
             raise ResourceDenied(self.refusal(refused), "unknown file") from None
         except OSError as failed:
             raise ResourceDenied(f"The file {file} couldn't be read: {failed}", "failed") from None
         if length is not None and len(data) != int(length):
             raise ResourceDenied(f"The file {file} broke off on its way: try again.", "failed")
-        return data
+        return data, name if name not in ("", ".", "..") else "", "" if kind == "application/octet-stream" else kind
 
     def hand_over(self, name: str, data: bytes) -> str:
         """The bytes handed over as a file named ``name``: its id."""
@@ -186,15 +192,15 @@ class Call:
         return await asyncio.to_thread(Files().hand_over, name, data)
 
     async def file(self, given: str, resource: str | None = None, name: str = "") -> Path:
-        """A file by its id, written in the home: its path. Named ``name``, or by what its bytes say it is. A path
-        in the home that is there already is that file."""
+        """A file by its id, written in the home: its path. Named ``name``, or as the file is named, or by what its
+        bytes say it is where it has no name. A path in the home that is there already is that file."""
         home = Path.cwd().resolve()
         path = (home / str(given)).resolve()
         if path.is_file() and path.is_relative_to(home):
             return path
-        data = await asyncio.to_thread(Files().read, str(given))
+        data, its_name, _ = await asyncio.to_thread(Files().fetch, str(given))
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(given))[:64] or "file"
-        named = PurePosixPath(str(name)).name if name else f"{safe}.{Files.kind(data)}"
+        named = PurePosixPath(str(name)).name if name else its_name or f"{safe}.{Files.kind(data)}"
         path = home / "in" / safe / named
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -289,18 +295,19 @@ class Records:
 
     async def secret(self, resource: str, ref: str | None = None) -> dict[str, Any]:
         """A secret's fields. With none kept yet, the members are asked for it: a connected account is connected
-        by a member in the space's secrets, and the run is told so."""
+        by a member who answers the question, and any other secret is filled in."""
         if ref:
             return (await self.read(resource, ref))["fields"]
         listed = (await self.call.asked("records:list", {"kind": resource})).get("records") or []
         kind = self.kinds().get(resource, {})
         if not listed:
+            named = str(kind.get("name") or resource)
             if kind.get("oauth"):
-                raise ResourceDenied(f"No account is connected for {kind.get('name') or resource}: a member "
-                                     f"connects one in the space's secrets, and then asks again.", "not_found")
-            made = await self.call.asked("question", {
-                "text": f"{kind.get('name') or resource}: fill it in, so that the agent can go on.",
-                "secret": {"kind": resource, "name": str(kind.get("name") or resource)}})
+                provider = str(kind["oauth"].get("provider") or "").replace("_", " ").title() or named
+                text = f"Connect a {provider} account, so that the agent can go on."
+            else:
+                text = f"{named}: fill it in, so that the agent can go on."
+            made = await self.call.asked("question", {"text": text, "secret": {"kind": resource, "name": named}})
             return (await self.read(resource, made["id"]))["fields"]
         if len(listed) > 1:
             named = ", ".join(str(r["keys"].get("account") or r["id"]) for r in listed)

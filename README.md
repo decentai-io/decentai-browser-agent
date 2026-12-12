@@ -62,6 +62,12 @@ docker exec browser-test sh -c '
   cd /w/decentai-browser-agent && python -m pytest tests -q --timeout=300'
 ```
 
-`bench/` measures the agent against real sites; it still speaks the earlier engine's API and waits to be moved.
+`bench/` measures the agent against real sites: each task in a session of its own, on an engine you name, with
+everything that waits for a member allowed.
+
+```bash
+DECENTAI_URL=https://decentai.example DECENTAI_KEY=<an API key> DECENTAI_ORGANIZATION=<id> \
+DECENTAI_SPACE=<id> python bench/bench.py <label> [task ...]
+```
 
 Questions: support@decentai.io.

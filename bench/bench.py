@@ -1,16 +1,18 @@
-"""The browser agent's benchmark: the same tasks, each in a chat of its own, on a DecentAI deployment.
+"""The browser agent's benchmark: the same tasks, each in a session of its own, on a DecentAI engine.
 
-    DECENTAI_URL=https://decentai.example DECENTAI_KEY=<an API key> python bench/bench.py <label> [task ...]
+    DECENTAI_URL=https://decentai.example DECENTAI_KEY=<an API key> DECENTAI_ORGANIZATION=<id> \
+    DECENTAI_SPACE=<id> python bench/bench.py <label> [task ...]
 
-For each task: a new chat asks the assistant to run the Browser agent with the task's goal and address, word for
-word. Every card is answered the same way, as a person who allows everything would: approvals allowed, a press
-"Go ahead", a script "Run it", a handoff "Done". A WebSocket stays open on each chat while it runs, as a browser
-tab does, so the deployment sends no mail for it.
+The space has the Browser agent, and the key's member is in it with the permission to approve. For each task, a new
+session of the space is started with the task's goal and address, word for word, for its assistant to give the
+Browser agent's `browse_run`. Whatever waits for a member is answered the same way, as a member who allows
+everything would: every call allowed, a choice that isn't a refusal, "Done" where a member is to act. A socket
+follows each session while it runs, as a browser tab does, so the engine notifies nobody for it.
 
 What is kept, per task, in bench/results/<label>.jsonl: the run's outcome, summary, steps and figures as the agent
-reported them (figures only from 2.0.0 on), the wall time from the message sent to the run's end, and every card
-by kind (the platform's approvals, the agent's questions, forms). Model calls and their time come from the
-deployment's usage records, by chat id, which the operator reads apart (bench/usage.js).
+gave them, the run's time from the call to its answer, the wall time from the session's start to its rest, and
+everything that waited for a member, by kind (a request to approve, a question). What the models used is read
+apart, for the organization, with `api:usage:list`.
 """
 
 from __future__ import annotations
@@ -23,53 +25,76 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 BASE = os.environ.get("DECENTAI_URL", "https://decentai.net").rstrip("/")
 KEY = os.environ["DECENTAI_KEY"]
+ORGANIZATION = os.environ["DECENTAI_ORGANIZATION"]
+SPACE = os.environ["DECENTAI_SPACE"]
 CTX = ssl.create_default_context()
 HERE = Path(__file__).resolve().parent
 
 TASKS = json.loads((HERE / "tasks.json").read_text(encoding="utf-8"))
 #: How long one task may take before it is given up on.
 LIMIT_SECONDS = 900
+#: The words of a choice that refuses: a member who allows everything picks another.
+REFUSALS = ("don", "no ", "no,", "cancel", "stop", "close")
+
+
+class Refused(Exception):
+    pass
 
 
 def call(endpoint: str, data: dict | None = None, timeout: int = 40) -> dict:
-    body = json.dumps({"endpoint": endpoint, "data": data or {}}).encode()
-    request = urllib.request.Request(BASE + "/app", body, method="POST", headers={
+    """One request of a user, as the api node takes it: `POST /api`, answered 200 or 400 with an `error`."""
+    body = json.dumps({"id": uuid.uuid4().hex[:12], "endpoint": endpoint,
+                       "data": {"organization": ORGANIZATION, **(data or {})}}).encode()
+    request = urllib.request.Request(BASE + "/api", body, method="POST", headers={
         "Content-Type": "application/json", "Authorization": f"Bearer {KEY}"})
     try:
         with urllib.request.urlopen(request, timeout=timeout, context=CTX) as answer:
-            return json.loads(answer.read())
+            said = json.loads(answer.read())
     except urllib.error.HTTPError as error:
-        return {"_error": error.code, "_body": error.read().decode(errors="replace")[:500]}
+        said = json.loads(error.read() or b"{}")
+    if said.get("status", 200) != 200 or "error" in said:
+        raise Refused(f"{endpoint}: {said.get('error')}: {said.get('detail')}")
+    return said.get("data") or {}
 
 
-def answer_for(card: dict) -> dict:
-    """The same answer every time: allow everything, choose the first choice that is not a refusal."""
-    kind, request = card.get("kind"), card.get("request") or {}
-    if kind == "approval":
-        return {"items": {item["id"]: True for item in request.get("items", [])}}
-    if kind in ("network", "confirm"):
-        return {"allowed": True}
-    expects = request.get("expects")
-    if expects == "choice":
-        choices = request.get("choices") or []
-        refusals = ("don", "no ", "no,", "cancel", "stop")
-        return {"choice": next((c for c in choices if not c.lower().startswith(refusals)), choices[0])}
-    if expects == "text":
-        return {"text": "Choose what fits the goal best."}
-    return {}
+def answer_for(waiting: dict) -> tuple[str, dict]:
+    """The same answer every time: every call allowed, a choice that isn't a refusal, words that leave it to the
+    agent. A question that makes a secret is left to wait: the bench types in no secret."""
+    if waiting.get("calls"):
+        calls = [{"call": c["call"], "answer": "yes"} for c in waiting["calls"] if not c.get("answer")]
+        return "api:calls:answer", {"id": waiting["id"], "calls": calls}
+    if waiting.get("secret") is not None:
+        return "", {}
+    answer = {}
+    for field in waiting.get("fields") or []:
+        options = field.get("options") or []
+        if field["type"] == "select":
+            answer[field["id"]] = next((o for o in options if not o.lower().startswith(REFUSALS)), options[0])
+        elif field["type"] == "select_many":
+            answer[field["id"]] = [o for o in options if not o.lower().startswith(REFUSALS)][:1] or options[:1]
+        elif field["type"] == "string":
+            answer[field["id"]] = "Choose what fits the goal best."
+        elif field.get("required"):
+            return "", {}  # a file or a secret: the bench has none to give
+    return "api:questions:answer", {"id": waiting["id"], "answer": answer}
 
 
-def hold(chat_id: str, stop: threading.Event) -> None:
-    """A socket on the chat, held open as a person's tab would be."""
+def follow(session: str, stop: threading.Event) -> None:
+    """A socket that follows the session, held open as a member's tab would be."""
     from websockets.sync.client import connect
+    address = BASE.replace("https://", "wss://").replace("http://", "ws://") + "/ws"
     while not stop.is_set():
         try:
-            with connect(f"{BASE.replace('https://', 'wss://')}/chats/{chat_id}", open_timeout=10,
-                         subprotocols=["bearer", KEY], ssl=CTX) as socket:
+            with connect(address, open_timeout=10, ssl=CTX if address.startswith("wss") else None) as socket:
+                socket.send(json.dumps({"authorization": f"Bearer {KEY}", "id": uuid.uuid4().hex[:12],
+                                        "endpoint": "api:sessions:follow",
+                                        "data": {"organization": ORGANIZATION, "id": session}}))
                 while not stop.is_set():
                     try:
                         socket.recv(timeout=5)
@@ -79,60 +104,61 @@ def hold(chat_id: str, stop: threading.Event) -> None:
             time.sleep(1)
 
 
+def seconds_between(start: str | None, end: str | None) -> float | None:
+    try:
+        read = lambda at: datetime.fromisoformat(at.replace("Z", "+00:00"))
+        return round((read(end) - read(start)).total_seconds(), 1)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 def one(task: dict, label: str) -> dict:
-    chat = call("AI:Chat:create", {"title": f"Browser bench {label} {task['id']}"})["chat"]["chat_id"]
-    stop = threading.Event()
-    threading.Thread(target=hold, args=(chat, stop), daemon=True).start()
-    time.sleep(2)
-    text = (f"Use the Browser agent's Run function once, with start_url {task['url']} and this goal, word for word: "
+    text = (f"Use the Browser agent's browse_run once, with start_url {task['url']} and this goal, word for word: "
             f"{task['goal']}\nDo nothing else; when it ends, tell me its outcome in one sentence.")
     began = time.time()
-    call("AI:Chat:input", {"chat_id": chat, "text": text, "files": [], "client_id": f"bench-{label}-{task['id']}"})
-    seen, cards, runs, replied, idle = 0, [], {}, False, False
+    session = call("api:sessions:start", {"space": SPACE, "text": text, "files": [],
+                                          "name": f"Browser bench {label} {task['id']}"})["id"]
+    stop = threading.Event()
+    threading.Thread(target=follow, args=(session, stop), daemon=True).start()
+    after, waited, answered = None, [], set()
+    browse: dict = {}  # the call of browse_run: its id, when it was asked, its answer and when
+    status = ""
     while time.time() - began < LIMIT_SECONDS:
-        for event in call("AI:Event:list", {"chat_id": chat, "after": seen}).get("events", []):
-            seen = max(seen, int(event.get("seq") or 0))
-            kind, data = event.get("event"), event.get("data") or {}
-            if kind == "card_opened":
-                answer = answer_for(data)
-                request = data.get("request") or {}
-                cards.append({"kind": data.get("kind"), "agent": data.get("agent") or "",
-                              "what": str(request.get("text") or [i.get("name") for i in request.get("items", [])])[:160],
-                              "after_s": round(time.time() - began, 1)})
-                call("AI:Approval:decide", {"card_id": data["card_id"], "answer": answer})
-            elif kind == "work" and "browse" in json.dumps(data).lower():
-                runs[data.get("id")] = data
-            elif kind == "message" and data.get("actor") == "assistant":
-                replied = True
-            elif kind == "idle":
-                idle = True
-        done = [r for r in runs.values() if r.get("status") not in ("running", "waiting")]
-        if runs and len(done) == len(runs) and replied and idle:
-            break
-        time.sleep(1)
-    stop.set()
-    browse = next(iter(runs.values()), {})
-    output = {}
-    for work in call("AI:Work:list", {"chat_id": chat}).get("work", []):
-        if (work.get("means") or {}).get("function") == "browse_run":
-            browse, ref = work, (work.get("output") or {}).get("ref")
-            if ref:
+        read = call("api:sessions:read", {"id": session, **({"after": after} if after else {})})
+        status = read["session"].get("status", "")
+        for event in read.get("events", []):
+            after, data = event["id"], event.get("data") or {}
+            for asked in data.get("calls") or []:
+                if (asked.get("arguments") or {}).get("function") == "browse_run" and not browse:
+                    browse = {"id": asked["id"], "asked_at": event.get("time")}
+            if browse and data.get("call") == browse["id"] and ("outputs" in data or "error" in data):
+                browse.update(answer=data, answered_at=event.get("time"))
+        for waiting in call("api:questions:list", {"space": SPACE}).get("questions", []):
+            if waiting.get("session") != session or waiting["id"] in answered:
+                continue
+            endpoint, asked = answer_for(waiting)
+            answered.add(waiting["id"])
+            waited.append({"kind": "approve" if waiting.get("calls") else "question",
+                           "what": str(waiting.get("text") or [c["call"] for c in waiting.get("calls") or []])[:160],
+                           "answered": bool(endpoint), "after_s": round(time.time() - began, 1)})
+            if endpoint:
                 try:
-                    output = json.loads(call("AI:Output:see", {"chat_id": chat, "ref": ref}).get("text") or "{}")
-                except ValueError:
-                    output = {}
-    seconds = None
-    try:
-        from datetime import datetime
-        seconds = round((datetime.fromisoformat(browse["ended"].replace("Z", "+00:00"))
-                         - datetime.fromisoformat(browse["started"].replace("Z", "+00:00"))).total_seconds(), 1)
-    except Exception:
-        pass
-    return {"label": label, "task": task["id"], "chat_id": chat, "status": browse.get("status"),
-            "outcome": output.get("outcome"), "summary": str(output.get("summary") or "")[:400],
-            "steps": output.get("steps"), "figures": output.get("figures"), "records": len(output.get("records") or []),
-            "run_seconds": seconds, "wall_seconds": round(time.time() - began, 1), "cards": cards,
-            "runs": len(runs)}
+                    call(endpoint, asked)
+                except Refused as refused:
+                    waited[-1]["refused"] = str(refused)
+        if browse.get("answer") and status in ("at rest", "done"):
+            break
+        if not read.get("more"):
+            time.sleep(1)
+    stop.set()
+    answer = browse.get("answer") or {}
+    output = answer.get("outputs") or {}
+    return {"label": label, "task": task["id"], "session": session, "status": status,
+            "error": answer.get("error"), "outcome": output.get("outcome"),
+            "summary": str(output.get("summary") or "")[:400], "steps": output.get("steps"),
+            "figures": output.get("figures"), "records": len(output.get("records") or []),
+            "run_seconds": seconds_between(browse.get("asked_at"), browse.get("answered_at")),
+            "wall_seconds": round(time.time() - began, 1), "waited": waited, "called": bool(browse)}
 
 
 def main() -> None:
@@ -147,7 +173,7 @@ def main() -> None:
         with out.open("a", encoding="utf-8") as kept:
             kept.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(json.dumps({k: row[k] for k in ("task", "status", "outcome", "steps", "run_seconds", "wall_seconds")}
-                         | {"cards": len(row["cards"])}), flush=True)
+                         | {"waited": len(row["waited"])}), flush=True)
 
 
 if __name__ == "__main__":

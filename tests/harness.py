@@ -195,9 +195,14 @@ class FileProxy:
                 chat = agent.chat
                 if chat is None or file not in chat.files:
                     return self.refuse("unknown file", f"this run has no file {file}")
-                body = chat.files[file]["content"]
+                body, name = chat.files[file]["content"], chat.files[file]["name"]
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
+                # as the engine's file proxy says them: the type told from the name, and the name per RFC 6266
+                self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")
+                plain = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in name)
+                self.send_header("Content-Disposition", f"attachment; filename=\"{plain}\"; "
+                                                        f"filename*=UTF-8''{urllib.parse.quote(name, safe='')}")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -686,7 +691,12 @@ class Chat:
             secret = data["secret"]
             of, kind = agent.kind(str(secret.get("kind")))
             assert of == "secrets", "a question makes a secret of a kind of secret"
-            asked = [f["id"] for f in kind.get("fields") or data.get("fields") or []]
+            if kind.get("oauth"):
+                # a question that connects an account: no fields and no keys, and a member answers by connecting one
+                assert "fields" not in data and "keys" not in secret, data
+                asked = list(self.provider.declared(kind, oauth=True))
+            else:
+                asked = [f["id"] for f in kind.get("fields") or data.get("fields") or []]
             given = await answered(self.sinks.form, kind["id"], {"fields": asked, "given": secret.get("keys") or {}})
             if not given:
                 raise Refusal("stopped", "The question was taken back: nobody answered.")
