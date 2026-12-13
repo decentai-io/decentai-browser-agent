@@ -674,8 +674,8 @@ class Chat:
         reply = await answered(self.sinks.llm, [{"role": "user", "text": data.get("text", "")}], None, files)
         text, stop = reply if isinstance(reply, tuple) else (reply, "end")
         if stop == "refusal" or not str(text):
-            raise Refusal("invalid request", "The model gave no text: it refused.")
-        return {"text": str(text)}
+            raise Refusal("invalid request", "The model, or its vendor, refused to answer.")
+        return {"text": str(text), "end": "length" if stop == "length" else "finished"}
 
     async def tell(self, agent: Installed, called: Optional[Called], data: dict) -> dict:
         assert set(data) <= {"text", "files"} and (data.get("text") or data.get("files")), data

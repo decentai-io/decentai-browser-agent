@@ -27,8 +27,8 @@ OFFICE = (("word/", "docx"), ("xl/", "xlsx"), ("ppt/", "pptx"))
 
 
 class Said(str):
-    """The model's words, with why it stopped: ``stop`` is end, or refusal (``refused``: the runtime gave no words,
-    and ``why`` says why). The runtime gives a run the model's whole text, so an answer is never cut short."""
+    """The model's words, with why it stopped: ``stop`` is end, length (``cut``: the model ran out of length, so
+    the words aren't whole), or refusal (``refused``: the runtime gave no words, and ``why`` says why)."""
 
     stop = "end"
     why = ""
@@ -36,6 +36,10 @@ class Said(str):
     @property
     def refused(self) -> bool:
         return self.stop == "refusal"
+
+    @property
+    def cut(self) -> bool:
+        return self.stop == "length"
 
 
 class Files:
@@ -142,7 +146,14 @@ class Call:
             said = Said("")
             said.stop, said.why = "refusal", str(refused)
             return said
-        return Said(str(answer.get("text") or ""))
+        said = Said(str(answer.get("text") or ""))
+        if not said:
+            # A runtime that doesn't yet say a refusal as one gives no words where the model, or its vendor,
+            # refused: a model that answers has words.
+            said.stop, said.why = "refusal", "The model gave no words."
+        elif answer.get("end") == "length":
+            said.stop = "length"
+        return said
 
     async def say(self, text: str = "", table: dict[str, Any] | None = None,
                   chart: dict[str, Any] | None = None) -> None:

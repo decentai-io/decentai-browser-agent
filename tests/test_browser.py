@@ -495,7 +495,54 @@ class TestAnUnreadableAnswer:
         assert status == "success", result
         assert result["outcome"] == "failed"
         assert "could not be read" in result["summary"]
+        # What the model wrote last is in the summary, whole: it is how the fault is found.
+        assert result["summary"].endswith("The last one, whole: I would click the shop link, I think.")
         assert result["steps"] == 3
+
+    def test_two_refusals_end_the_run_and_are_said_as_refusals(self, agents, shop):
+        """A model whose provider refuses to answer (its content filter)
+        is told so once, with what to do instead; a second refusal in a
+        row ends the run, said as that and not as an unreadable answer."""
+        provider, prompts = Records(), []
+
+        async def refusing(messages, max_tokens=None, pictures=None):
+            prompts.append(messages[-1]["text"])
+            if "Did the person ask ONLY to look" in prompts[-1]:
+                return '{"read_only": true}'
+            return "", "refusal"
+
+        person = Person(shop)
+        executor = Chat(provider, ChatSinks(llm=refusing, ask=person.ask, form=person.form, progress=_progress))
+        result, status = browse(agents, executor, "Copy the shop's terms, word for word", shop.url, max_steps=30)
+        assert status == "success", result
+        assert result["outcome"] == "failed" and "refused to answer" in result["summary"]
+        assert "could not be read" not in result["summary"]
+        assert any("extract with keep true copies them" in prompt for prompt in prompts)
+
+    def test_an_answer_is_read_with_why_it_stopped(self):
+        """The runtime's answer says how the model's words ended. No
+        words at all is a refusal, also from a runtime that gives an
+        empty text for one."""
+        from standard.call import Call
+
+        class Program:
+            screen = None
+
+            def __init__(self, answer):
+                self.answer = answer
+
+            async def ask(self, asked_for, data):
+                return self.answer
+
+        def said(answer):
+            return run(Call(Program(answer), 1, "browse_run", {}).model("Go on"))
+
+        whole, cut, none = said({"text": "Yes.", "end": "finished"}), said({"text": "Ye", "end": "length"}), said(
+            {"text": ""})
+        assert (whole, whole.cut, whole.refused) == ("Yes.", False, False)
+        assert (cut, cut.cut, cut.refused) == ("Ye", True, False)
+        assert (none, none.cut, none.refused) == ("", False, True)
+        assert said({"text": "Yes."}).stop == "end"  # a runtime that says no end
 
 
 class TestCircling:

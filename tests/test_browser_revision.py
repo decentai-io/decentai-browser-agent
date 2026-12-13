@@ -521,6 +521,27 @@ class TestTheLoop:
         assert shop.api_calls == ["/api/items?under=1000"], "the extraction reached the network"
         assert VISITOR not in said and result["figures"]["cards"] == 0
 
+    def test_an_extraction_keeps_what_it_returns_as_records_the_model_never_writes(self, agents, shop):
+        """With keep, what the code returns is kept as records, exactly as the page has it. The model is told
+        how many and which fields, and never shown the words: a provider that refuses to let a model repeat a
+        page's words at length has nothing to refuse."""
+        listed = ("return [...document.querySelectorAll('#list li')].map("
+                  "(li, i) => ({kind: 'item', row: i + 1, words: li.textContent}));")
+        executor, provider, mind, person = scripted(shop, [
+            {"do": "extract", "code": listed, "why": "To copy the list as it is", "keep": True},
+            {"do": "extract", "code": "return 'only words';", "why": "No record", "keep": True},
+            lambda text: {"do": "finish", "outcome": "done", "summary": last_actions(text), "evidence": "the list"},
+        ])
+        result, status = browse(agents, executor, "Copy the catalog word for word", shop.url + "/catalog")
+        assert status == "success", result
+        words = [record["words"] for record in result["records"]]
+        assert any("Hex dumbbell 10 kg pair — 140" in each for each in words) and len(words) >= 2
+        assert all(record["kind"] == "item" for record in result["records"])
+        told = "\n".join(mind.prompts)
+        assert f"kept {len(words)} ({len(words)} records), each with: kind, row, words" in told
+        assert "kept 0 of 1: with keep, the code returns an object, or a list of objects" in told
+        assert "the extraction returned" not in told
+
     def test_a_follow_up_is_told_what_the_earlier_run_did(self, agents, shop):
         executor, provider, mind, person = make(shop)
 

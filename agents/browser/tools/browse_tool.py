@@ -773,9 +773,11 @@ class _Run:
             if self.unreadable >= BrowseTool.UNREADABLE_STOP:
                 how = ("were cut off before they ended" if action.get("cut")
                        else "could not be read as actions")
+                # The last answer is said whole: what the model wrote is how the fault is found.
+                last = "" if action.get("cut") else f" The last one, whole: {action.get('raw') or '(no words)'}"
                 return {"outcome": "failed",
                         "summary": f"The model's last {self.unreadable} answers {how}, at "
-                                   f"{before.url} after {self.steps} steps."}, None, False
+                                   f"{before.url} after {self.steps} steps.{last}"}, None, False
             mark = self._mark(what, action, before)
             if mark in self.idle_marks:
                 # Done on this very page a moment ago, and it changed
@@ -981,8 +983,10 @@ class _Run:
             return await self.finish(action, snapshot, line), None
         elif what == "invalid":
             if action.get("refused"):
-                result = ("the model's provider refused to answer (its content filter): nothing was done; "
-                          "what is on this page may be what it refuses")
+                result = ("the model's provider refused to answer (its content filter): nothing was done. "
+                          "What it refuses is most often an answer that repeats a page's own words at length. "
+                          "Do not write such words yourself: extract with keep true copies them into the "
+                          "records as they are")
             elif action.get("cut"):
                 result = ("your answer was cut off before it ended, so nothing was done: "
                           "answer with less — fewer and shorter records in one remember")
@@ -1118,7 +1122,25 @@ class _Run:
                     "each extraction is asked of the person first]")
         if found["failed"]:
             return f"the extraction failed: {found['failed'][:300]}" + said
+        if action.get("keep") is True:
+            return self._keep_extracted(found["answer"]) + said
         return "the extraction returned:\n" + cut(found["answer"], self.TAKEN_CHARS) + said
+
+    def _keep_extracted(self, answer: str) -> str:
+        """What an extraction returned, kept as records without the model's writing them: the page's own words,
+        exactly. The model is told how many were kept and which fields they have, never the words."""
+        try:
+            returned = json.loads(answer)
+        except ValueError:
+            returned = None
+        records = returned if isinstance(returned, list) else [returned]
+        memory = self.brain.memory
+        kept = memory.keep(records)
+        if not kept or kept < len(records):
+            return (f"kept {kept} of {len(records)}: with keep, the code returns an object, or a list of objects, "
+                    f"each a record with named fields")
+        fields = sorted({str(name) for record in records for name in record})
+        return f"kept {kept} ({len(memory.records)} records), each with: {', '.join(fields)}"
 
     async def script(self, action: Dict[str, Any], snapshot: Snapshot) -> str:
         """JavaScript in the page, when the person allows it — asked

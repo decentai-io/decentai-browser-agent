@@ -74,7 +74,7 @@ Looking beneath the page, when the outline is not enough:
 - response {id}     what came back for one of them, when it is data or text
 - console           what the page logged
 - request {url}     GET an address of this page's own site with its session, as data: the next page of a list, another date
-- extract {code, why}   JavaScript that only READS: the body of an async function given `document` (a copy of the page); what it returns is your answer. It cannot reach the network, storage or the live page. Use it to pull a table or list out at once. Runs without asking the person, who is shown that it ran, and why.
+- extract {code, why, keep?}   JavaScript that only READS: the body of an async function given `document` (a copy of the page); what it returns is your answer. It cannot reach the network, storage or the live page. Use it to pull a table or list out at once. Runs without asking the person, who is shown that it ran, and why. keep true: what it returns, an object or a list of objects, is kept as records, as remember keeps them, and you are told how many and their fields, not their words. Use keep where the goal wants a page's own words exactly and at length (quotes, an article, a poem): they are copied from the page as they are, and you do not write them.
 - script {code, why}    JavaScript that ACTS in the live page. The person is asked every time and sees the code: use it last, under 600 characters.
 
 effect, on click, select, download and upload: what you expect — "looks" (shows something: a search, a filter, opening a page), "changes" (something the person can undo: a basket, a draft, a setting), "commits" (cannot be undone or reaches someone: paying, ordering, booking, sending, publishing, deleting, accepting).
@@ -243,7 +243,7 @@ class Brain:
             # cut short: each is told back as what it is.
             return {"actions": [{"do": "invalid", "cut": bool(getattr(answer, "cut", False)),
                                  "refused": bool(getattr(answer, "refused", False)),
-                                 "raw": str(answer)[:300]}], "next": ""}
+                                 "raw": str(answer)}], "next": ""}
         if isinstance(parsed.get("plan"), list) and parsed["plan"]:
             self.plan.take(parsed["plan"])
         self.next = " ".join(str(parsed.get("next") or "").split())[:200]

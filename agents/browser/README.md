@@ -43,7 +43,9 @@ the whole call — the instructions, the goal, whether to only look, the
 earlier call, the site's notes — comes first in the text the model is
 given, the part a provider caches; the plan, the ledger, the actions and
 the page follow. A provider that refuses to answer (its content filter)
-is said as that, and two refusals in a row end the run.
+is said as that, and two refusals in a row end the run. Three answers in
+a row that are not the JSON object end it too, and the result holds the
+last one whole.
 
 How much of each part it is shown is a share of the step's prompt
 (`tools/memory.py`); everything is kept by the code and nothing is
@@ -97,6 +99,13 @@ watched meanwhile: if it changes — by the code reaching past its copy,
 or by the page itself, which cannot be told apart — that is reported,
 and every later extraction in the run is asked of the person like a
 script. Each extraction shows as the call's progress when it runs.
+
+With `keep`, what an extraction returns is kept as records, as
+`remember` keeps them, and the model is told how many and which fields,
+not the words. It is for a goal that wants a page's own words exactly
+and at length (quotes, an article): they are copied from the page as
+they are, and the model never writes them, which a provider's content
+filter may refuse to let it do.
 
 Cookies, stored values and headers are never shown: they are the
 person's session, not the page's content.

@@ -10,7 +10,7 @@
   ],
   "agent_id": "browser",
   "agent_name": "Browser",
-  "agent_version": "3.1.0",
+  "agent_version": "3.1.1",
   "agent_description": "Drives a real web browser on any site, for what no other agent covers: prefer a dedicated agent when one is installed for the site. It goes somewhere and finds, reads, compares, fills in, buys or signs in, and reads a page as a person would see it. The members watch the browser on the screen, and may be asked to take it over when a site wants a person. Sign-ins are the agent's to ask for: it asks for what a site's sign-in needs once, and keeps it as a secret of the space; a one-time code is asked every time and never kept. Never ask a member for a password in words. Anything that can't be taken back (paying, ordering, sending, deleting, publishing) stops and asks a member first, and so does any change at all when they asked only to look, and any script it wants to run in the page.",
   "network_hosts": [
     "any"
