@@ -189,10 +189,11 @@ WATCH_MAX_SECONDS = 3600
 #: While the person only watches, a picture this often; acting on the
 #: screen makes pictures follow their hand (HANDOFF_FRAME_MIN_SECONDS).
 WATCH_IDLE_FRAME_SECONDS = 1.0
-#: What a watch asks, and its answers.
-WATCH_QUESTION = ("The browser is on the screen: use it as you like. Answer when you are done; "
-                  "the next run goes on from where you leave it.")
-WATCH_DONE, WATCH_QUIT = "Done", "Close the browser"
+#: What a watch says under the browser, and the one answer that ends it. A watch waits for nothing: a run works
+#: in the browser while it shows, so the words ask for no answer before anything.
+WATCH_QUESTION = ("The browser stays here until you hide it. Use it yourself, or ask for something and "
+                  "watch it done.")
+WATCH_HIDE = "Hide the browser"
 
 
 #: A session's browser nobody has used for this long is closed: Chromium
@@ -411,13 +412,14 @@ class BrowseTool(ToolBase):
 
     async def watch(self, call):
         """The browser shown on request, before anything is asked: the
-        session's kept browser, or a fresh one at a blank page that is
-        kept from now on. Pictures flow, the person's hand reaches the
+        session's kept browser, or a fresh one that is kept from now on,
+        at its start page (a box for an address) when it was nowhere. Pictures flow, the person's hand reaches the
         page, and whatever they did — a sign-in above all — is the
-        browser's state for the next run. Ends when they answer the
-        watch's question, or on its own clock. Never holds the browser's
-        lock: a run takes it whenever it needs to, and the person
-        watches until the run is done."""
+        browser's state for the next run. Ends when they hide it, which
+        is the one answer of the watch's question, or on its own clock.
+        Never holds the browser's lock: a run takes it whenever it needs
+        to, and the person watches the run work, and goes on watching
+        when it is done."""
         kept = BROWSER.get()
         if str(call.inputs.get("action") or "open") == "quit":
             return await self._quit(call, kept)
@@ -433,12 +435,18 @@ class BrowseTool(ToolBase):
                     await call.progress(str(exc))
             kept = BROWSER.keep(driver)
         driver = kept.driver
+        if not kept.lock.locked():
+            # Nowhere yet: the start page, with its box for an address, where a blank page would be.
+            try:
+                await driver.home()
+            except Exception:
+                pass
         await call.progress("Showing the browser")
         started = time.monotonic()
         opened_at = driver.page.url if driver.page is not None else ""
         PICTURES.join()
         await PICTURES.soon(call, driver)
-        asking = asyncio.ensure_future(call.ask(WATCH_QUESTION, choices=[WATCH_DONE, WATCH_QUIT]))
+        asking = asyncio.ensure_future(call.ask(WATCH_QUESTION, choices=[WATCH_HIDE]))
 
         def until() -> str:
             if asking.done():
@@ -458,7 +466,6 @@ class BrowseTool(ToolBase):
         finally:
             if not asking.done():
                 asking.cancel()
-        answer = asking.result() if asking.done() and not asking.cancelled() else None
         # A page their hand opened loads after the input that opened it
         # was told: where they left the browser is said once at the end.
         left_at = driver.page.url if driver.page is not None else ""
@@ -477,12 +484,11 @@ class BrowseTool(ToolBase):
                 for domain in dict.fromkeys((domain_of(driver.page.url), domain_of(opened_at))):
                     await _Run.keep_session(call, driver, domain)
         await PICTURES.leave(call)
-        if answer == WATCH_QUIT:
-            return await self._quit(call, BROWSER.get())
         await BROWSER.idle(call)
         url = driver.page.url if driver.page is not None else ""
         return {"outcome": outcome, "final_url": url,
-                "summary": {"closed": "The person was done with the browser.",
+                "summary": {"closed": "The person hid the browser. It stays open, and a run goes on from "
+                                      "where it is.",
                             "timeout": "The watch ended on its own clock.",
                             "browser_closed": "The browser closed."}.get(outcome, outcome)}, "success"
 

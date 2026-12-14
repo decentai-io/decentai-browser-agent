@@ -10,7 +10,7 @@
   ],
   "agent_id": "browser",
   "agent_name": "Browser",
-  "agent_version": "3.1.1",
+  "agent_version": "3.1.2",
   "agent_description": "Drives a real web browser on any site, for what no other agent covers: prefer a dedicated agent when one is installed for the site. It goes somewhere and finds, reads, compares, fills in, buys or signs in, and reads a page as a person would see it. The members watch the browser on the screen, and may be asked to take it over when a site wants a person. Sign-ins are the agent's to ask for: it asks for what a site's sign-in needs once, and keeps it as a secret of the space; a one-time code is asked every time and never kept. Never ask a member for a password in words. Anything that can't be taken back (paying, ordering, sending, deleting, publishing) stops and asks a member first, and so does any change at all when they asked only to look, and any script it wants to run in the page.",
   "network_hosts": [
     "any"
@@ -153,7 +153,7 @@
     {
       "id": "browse_watch",
       "name": "Watch",
-      "description": "Shows this session's browser on the screen before anything is asked of it: the page the last call left, or a blank page. A member uses it there (signs in, goes somewhere) and answers when done, and the next run goes on from there. What they did is kept on the site's notes, in words, never what they typed, and a sign-in they did is kept as the site's session. Call it when a member wants to see the browser or use it themselves, to sign in by hand say; it is not a step in a task. With action \"quit\" the browser is closed, and where it was is remembered while the run lasts.",
+      "description": "Shows this session's browser in the session and keeps it shown until a member hides it: the page the last call left, or a blank page. It waits for nothing: while the browser shows, call browse_run as you would without it, and the members watch the run work in the browser, which stays shown after the run. Never ask a member to hide the browser or to answer anything first. A member may also use it themselves (sign in, go somewhere), and the next run goes on from where they leave it. What they did is kept on the site's notes, in words, never what they typed, and a sign-in they did is kept as the site's session. Call it when a member wants to see the browser or use it themselves, to sign in by hand say; it is not a step in a task. The call ends only when a member hides the browser, so do not wait for it. With action \"quit\" the browser is closed, and where it was is remembered while the run lasts.",
       "level": 0,
       "timeout_seconds": 3600,
       "inputs": {

@@ -495,6 +495,53 @@ class Driver:
     def _locator(self, n: int):
         return self.page.locator(f'[data-dai-mark="{int(n)}"]').first
 
+    #: Where a browser opened for a person starts, in place of a blank page: one box for an address or a search,
+    #: as a browser's own start page has, since a page shown as a picture has no address bar. It is the blank
+    #: page with content on it: its address stays about:blank, so nothing that reads where the browser is sees a
+    #: new place. Large, because the picture is often seen small, on a phone. What is typed with a scheme or as
+    #: a host name is opened as an address; anything else is searched for.
+    HOME_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Browser</title>
+<style>
+html, body { height: 100%; margin: 0; }
+body { display: flex; align-items: center; justify-content: center; background: #f3f5f7; color: #1b1f24;
+       font: 22px system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+form { width: min(880px, 86vw); text-align: center; }
+h1 { font-size: 40px; font-weight: 600; margin: 0 0 26px; }
+input { width: 100%; box-sizing: border-box; font: inherit; font-size: 30px; padding: 22px 30px;
+        border: 2px solid #c3c8d0; border-radius: 999px; outline: none; background: #fff; color: inherit; }
+input:focus { border-color: #2f9e6e; box-shadow: 0 0 0 5px rgba(47, 158, 110, .18); }
+p { color: #5b6470; margin: 20px 0 0; }
+</style></head>
+<body><form id="go">
+<h1>Where to?</h1>
+<input id="where" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus
+       aria-label="An address, or what to search for" placeholder="An address, or what to search for">
+<p>Type an address or a search, then press Enter.</p>
+</form>
+<script>
+document.getElementById('go').addEventListener('submit', function (event) {
+  event.preventDefault();
+  var said = document.getElementById('where').value.trim();
+  if (!said) return;
+  var address = /^[a-z][a-z0-9+.-]*:\/\//i.test(said) ? said
+    : (/^[^\s\/]+\.[^\s]+$/.test(said) || /^localhost(:\d+)?(\/.*)?$/i.test(said)) ? 'https://' + said
+    : 'https://duckduckgo.com/?q=' + encodeURIComponent(said);
+  location.href = address;
+});
+</script></body></html>"""
+
+    async def home(self) -> None:
+        """The start page, where the browser's page is blank: a browser shown to a person who was nowhere yet
+        gives them somewhere to type where to go."""
+        if self.page is None or self.page.url not in ("", "about:blank"):
+            return
+        await self.page.set_content(self.HOME_HTML, wait_until="domcontentloaded")
+        try:
+            await self.page.focus("#where")
+        except Exception:
+            pass
+
     async def goto(self, url: str) -> None:
         why = self.policy.refusal(url)
         if why:
