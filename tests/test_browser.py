@@ -149,22 +149,21 @@ class Shopper:
 #: The words of a hand-over, of a watch, and of a run that paused for a
 #: member who acted on its screen.
 HANDED = "Please do it on the screen"
-WATCHED = "until you hide it"
-PAUSED = "so the run waits"
+#: What a question would have to say to be about a shown browser or a hand on it: none is asked.
+WATCHED = "hide"
+PAUSED = "the run waits"
 
 
 class Person:
     """The scripted person: gives the sign-in once, as the question that
     makes it a secret, approves the order, presses the human check when
-    handed the browser, and hides a watched browser when ``watched``
-    is set."""
+    handed the browser. A browser shown to them, or their hand on it
+    while a run works, asks them nothing."""
 
     def __init__(self, shop):
         self.shop = shop
         self.asked = []
         self.logins_given = 0
-        self.watched = asyncio.Event()
-        self.watch_choices = None
 
     async def form(self, kind, asked):
         self.logins_given += 1
@@ -174,13 +173,6 @@ class Person:
 
     async def ask(self, question, choices, expects):
         self.asked.append(question)
-        if WATCHED in question:
-            await self.watched.wait()
-            self.watched.clear()
-            self.watch_choices = choices
-            return "Hide the browser"
-        if PAUSED in question:
-            return "Done"
         if choices and "Approve placing the order" in choices:
             return "Approve placing the order"
         if HANDED in question:
@@ -227,6 +219,13 @@ def showing(agents, seen):
         if text == "Showing the browser":
             seen["call_id"] = latest_call(agents)
     return progress
+
+
+async def hidden(agent, executor, watching):
+    """The shown browser told to hide, as the model does when a member asks: what the watch then gives."""
+    told, status = await executor.invoke(agent, "browse_watch", {"action": "hide"}, chat_level=2)
+    assert status == "success" and told["outcome"] == "closed" and "hidden" in told["summary"], told
+    return await asyncio.wait_for(watching, 20)
 
 
 def pressed(key, **more):
@@ -672,12 +671,15 @@ class TestShopping:
             while "call_id" not in seen:
                 await asyncio.sleep(0.05)
             await asyncio.sleep(0.5)
-            # The person goes to the shop's first link by the keyboard,
-            # then says they are done.
+            # The person goes to the shop's first link by the keyboard.
+            # Nobody is asked anything: the browser is hidden when that
+            # is asked for.
             assert await executor.screen_input(seen["call_id"], pressed("Tab") + pressed("Enter"))
             await asyncio.sleep(1.0)
-            person.watched.set()
-            closed = await asyncio.wait_for(watching, 20)
+            # A second watch is not opened beside the one that shows.
+            twice, _ = await executor.invoke(agents["browser"], "browse_watch", {}, chat_level=2)
+            assert twice["outcome"] == "shown", twice
+            closed = await hidden(agents["browser"], executor, watching)
             # What the person did in the watched browser is on the
             # site's notes, before any run rewrites them.
             noted = [row["values"]["notes"] for row in provider.data.get("notes", {}).values()]
@@ -692,8 +694,7 @@ class TestShopping:
                 "goal": "Put the dumbbell under 500 in my basket and order it",
                 "start_url": shop.url}, chat_level=2)
             assert not watching.done(), "the watch outlives the run"
-            person.watched.set()
-            after = await asyncio.wait_for(watching, 20)
+            after = await hidden(agents["browser"], executor, watching)
             return closed, after, ran, noted
 
         (closed, s1), (after, s2), (ran, s3), noted = run(scenario())
@@ -705,11 +706,9 @@ class TestShopping:
         assert s3 == "success" and ran["outcome"] == "done", ran
         assert s2 == "success" and after["outcome"] == "closed", after
         assert after["final_url"].endswith("/ordered"), "the watch showed the run's browser to the end"
-        assert sum(1 for q in person.asked if WATCHED in q) == 2
-        # A watch has one answer, which hides the browser and leaves it open: nothing in its words asks the
-        # person to answer before a run may work.
-        assert person.watch_choices == ["Hide the browser"], person.watch_choices
-        assert "hid the browser" in closed["summary"] and "stays open" in closed["summary"], closed
+        # A shown browser asks the person nothing, and nothing of theirs is waited for before a run works.
+        assert not any(WATCHED in q.lower() or "browser is" in q.lower() for q in person.asked), person.asked
+        assert "hidden" in closed["summary"] and "stays open" in closed["summary"], closed
 
     def test_a_browser_that_was_nowhere_opens_at_a_box_for_an_address(self, agents, shop):
         """A browser shown to a person before it went anywhere was a
@@ -729,8 +728,7 @@ class TestShopping:
             # The box has the keyboard from the start: nothing is clicked first.
             assert await executor.screen_input(seen["call_id"], typed(shop.url + "/login") + pressed("Enter"))
             await asyncio.sleep(2.0)
-            person.watched.set()
-            return await asyncio.wait_for(watching, 20)
+            return await hidden(fresh["browser"], executor, watching)
 
         closed, status = run(scenario())
         assert status == "success" and closed["outcome"] == "closed", closed
@@ -761,8 +759,7 @@ class TestShopping:
                     break
                 await asyncio.sleep(0.05)
             await asyncio.sleep(1.5)
-            person.watched.set()
-            closed = await asyncio.wait_for(watching, 20)
+            closed = await hidden(agents["browser"], executor, watching)
             # The browser goes — closed on purpose here, or with its run
             # elsewhere — and a run opens a fresh one.
             await executor.invoke(agents["browser"], "browse_watch", {"action": "quit"}, chat_level=2)
@@ -800,8 +797,7 @@ class TestShopping:
             while "call_id" not in seen:
                 await asyncio.sleep(0.05)
             await asyncio.sleep(0.5)
-            person.watched.set()
-            resumed = await asyncio.wait_for(watching, 20)
+            resumed = await hidden(agents["browser"], executor, watching)
             again = await executor.invoke(agents["browser"], "browse_watch", {"action": "quit"}, chat_level=2)
             return quit_, resumed, again
 
@@ -868,8 +864,9 @@ class TestShopping:
 
     def test_the_person_takes_the_browser_mid_run(self, agents, shop):
         """A hand on the screen while the run works pauses it: what they
-        do reaches the page, they are asked to say when they are done,
-        and the model is told what they did and to look again."""
+        do reaches the page, and nothing is asked of them. When their
+        hand is still the run goes on by itself, and the model is told
+        what they did and to look again."""
         executor, provider, mind, person = make(shop)
         seen = {"taken": False}
 
@@ -877,45 +874,47 @@ class TestShopping:
             await _progress(text)
             if text.startswith("click [") and not seen["taken"]:
                 seen["taken"] = True
-                assert await executor.screen_input(latest_call(agents), pressed("Escape"))
+                assert await executor.screen_input(latest_call(agents), pressed("Escape") + pressed("Enter"))
 
-        async def ask(question, choices, expects):
-            if PAUSED in question:
-                person.asked.append(question)
-                # While they hold it, they press a key of their own.
-                await executor.screen_input(latest_call(agents), pressed("Enter"))
-                await asyncio.sleep(0.5)
-                return "Done"
-            return await person.ask(question, choices, expects)
-
-        executor.sinks.progress, executor.sinks.ask = progress, ask
+        executor.sinks.progress = progress
         result, status = browse(agents, executor, "Put the dumbbell under 500 in my basket and order it", shop.url)
         assert status == "success" and result["outcome"] == "done", result
-        assert seen["taken"] and any(PAUSED in q for q in person.asked)
-        assert "The person took the browser" in executor.progress
-        assert "The person handed the browser back" in executor.progress
+        assert seen["taken"]
+        assert not any(PAUSED in q or "Done" in q for q in person.asked), person.asked
+        assert "You have the browser: the run waits while you use it" in executor.progress
+        assert "Going on from where you left the browser" in executor.progress
         assert any("took the browser for a while" in p and "pressed Enter" in p
                    for p in mind.prompts), "what the person did reached the model in words"
 
-    def test_a_person_who_takes_the_browser_may_stop_the_run(self, agents, shop):
+    def test_a_hand_over_goes_on_by_itself_when_the_person_has_done_it(self, agents, shop):
+        """A page that wants a human is handed over with a question that
+        says what to do. The person does it and answers nothing: when
+        their hand is still the question is taken back and the run goes
+        on."""
+        shop.captcha_on_items = True
         executor, provider, mind, person = make(shop)
-        seen = {"taken": False}
-
-        async def progress(text):
-            await _progress(text)
-            if text.startswith("click [") and not seen["taken"]:
-                seen["taken"] = True
-                await executor.screen_input(latest_call(agents), pressed("Escape"))
+        seen = {"taken_back": False}
 
         async def ask(question, choices, expects):
-            if PAUSED in question:
-                return "Stop"
-            return await person.ask(question, choices, expects)
+            if HANDED not in question:
+                return await person.ask(question, choices, expects)
+            person.asked.append(question)
+            assert choices == ["Done", "Stop"], choices
+            import urllib.request
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"{shop.url}/human", data=b"").read()
+            # Their hand on the screen, and then nothing: no answer comes.
+            await executor.screen_input(latest_call(agents), pressed("Shift"))
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                seen["taken_back"] = True
+                raise
 
-        executor.sinks.progress, executor.sinks.ask = progress, ask
-        result, status = browse(agents, executor, "Put the dumbbell under 500 in my basket and order it", shop.url)
-        assert status == "success" and result["outcome"] == "stopped_by_person", result
-        assert shop.orders == []
+        executor.sinks.ask = ask
+        result, status = browse(agents, executor, "Order the dumbbell under 500", shop.url)
+        assert status == "success" and result["outcome"] == "done", result
+        assert result["handoffs"] == 1 and shop.human_checks == 1
+        assert seen["taken_back"], "the question was not taken back"
 
     def test_a_refused_approval_stops_the_run(self, agents, shop):
         executor, provider, mind, person = make(shop)

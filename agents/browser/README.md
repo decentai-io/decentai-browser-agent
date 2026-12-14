@@ -124,16 +124,17 @@ one, and typing comes as text. What they did is told back in words —
 the call ends.
 
 A member who acts on the screen while a run works takes the browser:
-the run pauses, their hand reaches the page, and they are asked to
-answer Done when they are finished, or Stop to end the run. The model
-is then told what they did and looks again at the page as they left it.
+the run pauses for as long as their hand is on it, and their hand
+reaches the page. Nothing is asked of them: when they have been still
+for a few seconds the run goes on by itself. The model is then told
+what they did and looks again at the page as they left it.
 
 ## Functions
 
 | Function | Level | What it does |
 |---|---|---|
 | `browse_run` | 1 | Does what the goal says from `start_url`, up to `max_steps` (60 by default, 200 at most). Without `start_url` it continues on the page the session's browser was left at. `files` are the ids of files a member gave for a page to take (`upload`). Returns the outcome (`done`, `stopped`, `stopped_by_person` when a member answered Stop, `failed`, `budget`), a summary, the records found, the steps taken, the final URL, a screenshot's id (`file_ref`), what was approved, how many handoffs, any downloads (each handed over as a file), and the run's figures. Records too many for the result are handed over whole as `records.json` (`records_file`), and several are also told as a table, in parts when long |
-| `browse_watch` | 0 | Shows the session's browser on the screen and keeps it shown until a member hides it, which is the one answer of the question under it. It waits for nothing: a `browse_run` called meanwhile works in the same browser, the members watch it, and the browser stays shown after it. A member may also look, sign in or go somewhere themselves. The model calls it when a member wants to see or use the browser, not as a step in a task. A browser that was nowhere yet opens at a start page with one box, for an address or a search, since a page shown as a picture has no address bar. `action: quit` closes the browser and remembers where it was |
+| `browse_watch` | 0 | Shows the session's browser on the screen and keeps it shown. It asks the members nothing and waits for nothing: a `browse_run` called meanwhile works in the same browser, the members watch it, and the browser stays shown after it. A member may also look, sign in or go somewhere themselves, at any time. The model calls it when a member wants to see or use the browser, not as a step in a task. A browser that was nowhere yet opens at a start page with one box, for an address or a search, since a page shown as a picture has no address bar. `action: hide` shows it no more and leaves it open; `action: quit` closes the browser and remembers where it was |
 | `browse_screenshot` | 0 | Opens a page and returns a screenshot as a file, with its title and final URL |
 
 A run serves one session, so it holds one browser: it stays open after
@@ -186,9 +187,10 @@ few dozen).
   "Place order") is not asked again.
 - **A page that wants a human.** A CAPTCHA, an approval on the person's
   phone, a sign-in a script may not do: the model sees it and hands the
-  browser over — the screen, and a question asking them to do it there
-  and answer — the agent feeds the person's hand to the page, and
-  continues when they answer Done. A run that got nowhere, and found
+  browser over — the screen, and a question saying what to do there —
+  the agent feeds the person's hand to the page, and continues by
+  itself once they have done it and their hand is still; answering Done
+  is only a shorter way. A run that got nowhere, and found
   no other way, offers the browser too, once for a page, before it
   gives up.
 - **A script.** See above: theirs to allow, each time. An extraction is

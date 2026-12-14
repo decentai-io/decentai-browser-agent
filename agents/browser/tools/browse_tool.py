@@ -19,8 +19,11 @@ page, before the run gives up.
 The screen (decentai docs/7-runtime/10-what-a-run-asks-for.md, "The
 screen") is the browser's picture: what a member does on it is done to
 the page as it arrives, and a new picture follows. A member who acts on
-it while a run works pauses the run with a question until they say
-they are done; a hand-over is the screen and a question together.
+it while a run works pauses the run for as long as their hand is on it:
+nothing is asked of them, and the run goes on by itself when they stop.
+A browser shown on request asks nothing either. Only a hand-over, when
+a page wants a person, is the screen and a question together, and even
+that goes on by itself once they have done it.
 """
 
 from __future__ import annotations
@@ -124,17 +127,19 @@ class Pictures:
 PICTURES = Pictures()
 
 
-async def drive(call, driver, until, idle_interval: float = HANDOFF_FRAME_SECONDS, may_drive=None):
+async def drive(call, driver, until, idle_interval: float = HANDOFF_FRAME_SECONDS, may_drive=None,
+                hand: Optional[List[float]] = None):
     """The person's hand on a browser: what they do on the screen goes
     to the page the moment it arrives, and pictures flow on their own
     clock beside it — one every HANDOFF_FRAME_MIN_SECONDS while they
     act, lighter ones, and one every ``idle_interval`` otherwise. Ends
     when ``until()`` says why. ``may_drive()`` false means a run holds
     the browser now: what the person does is left for the run, which
-    pauses for them. Returns (why, what they did in words)."""
+    pauses for them. ``hand``, when given, holds the moment they last
+    acted, for ``until`` to read. Returns (why, what they did in words)."""
     trail: List[str] = []
     stop = asyncio.Event()
-    acted = [0.0]
+    acted = hand if hand is not None else [0.0]
 
     async def frames() -> None:
         while not stop.is_set():
@@ -189,11 +194,39 @@ WATCH_MAX_SECONDS = 3600
 #: While the person only watches, a picture this often; acting on the
 #: screen makes pictures follow their hand (HANDOFF_FRAME_MIN_SECONDS).
 WATCH_IDLE_FRAME_SECONDS = 1.0
-#: What a watch says under the browser, and the one answer that ends it. A watch waits for nothing: a run works
-#: in the browser while it shows, so the words ask for no answer before anything.
-WATCH_QUESTION = ("The browser stays here until you hide it. Use it yourself, or ask for something and "
-                  "watch it done.")
-WATCH_HIDE = "Hide the browser"
+#: A person who took the browser while a run works has let it go when their hand has been still this long:
+#: nothing is asked of them, and the run goes on from the page as they left it.
+HAND_BACK_SECONDS = 4.0
+#: A person handed the browser for what only they can do: once they have acted and been still this long, the
+#: run looks again by itself. Their Done is only a shorter way.
+HANDOFF_STILL_SECONDS = 6.0
+
+
+class Watch:
+    """The watch that shows the browser now, if any. A watch asks the members nothing: it shows the browser
+    until it is told to hide (another call of the function, with ``action: hide``), the browser closes, or its
+    own clock ends it. A second one is not opened beside it."""
+
+    def __init__(self):
+        self.hide: Optional[asyncio.Event] = None
+
+    def begin(self) -> asyncio.Event:
+        self.hide = asyncio.Event()
+        return self.hide
+
+    def over(self, hide: asyncio.Event) -> None:
+        if self.hide is hide:
+            self.hide = None
+
+    def end(self) -> bool:
+        """Tells the watch to hide: whether one was showing."""
+        if self.hide is None:
+            return False
+        self.hide.set()
+        return True
+
+
+WATCH = Watch()
 
 
 #: A session's browser nobody has used for this long is closed: Chromium
@@ -415,14 +448,26 @@ class BrowseTool(ToolBase):
         session's kept browser, or a fresh one that is kept from now on,
         at its start page (a box for an address) when it was nowhere. Pictures flow, the person's hand reaches the
         page, and whatever they did — a sign-in above all — is the
-        browser's state for the next run. Ends when they hide it, which
-        is the one answer of the watch's question, or on its own clock.
-        Never holds the browser's lock: a run takes it whenever it needs
-        to, and the person watches the run work, and goes on watching
-        when it is done."""
+        browser's state for the next run. It asks them nothing. It ends
+        when it is told to hide (``action: hide``), when the browser is
+        closed (``action: quit``), or on its own clock. Never holds the
+        browser's lock: a run takes it whenever it needs to, and the
+        person watches the run work, and goes on watching when it is
+        done."""
         kept = BROWSER.get()
-        if str(call.inputs.get("action") or "open") == "quit":
+        action = str(call.inputs.get("action") or "open")
+        if action == "quit":
+            WATCH.end()
             return await self._quit(call, kept)
+        here = kept.driver.page.url if kept is not None and kept.driver.page is not None else ""
+        if action == "hide":
+            shown = WATCH.end()
+            return {"outcome": "closed", "final_url": here,
+                    "summary": "The browser is hidden. It stays open, and a run goes on from where it is."
+                    if shown else "The browser was not shown."}, "success"
+        if WATCH.hide is not None and kept is not None:
+            return {"outcome": "shown", "final_url": here,
+                    "summary": "The browser is shown already. Call browse_run for what is asked of it."}, "success"
         if kept is None:
             resume = BROWSER.was
             driver = Driver(headless=self._headless())
@@ -446,10 +491,10 @@ class BrowseTool(ToolBase):
         opened_at = driver.page.url if driver.page is not None else ""
         PICTURES.join()
         await PICTURES.soon(call, driver)
-        asking = asyncio.ensure_future(call.ask(WATCH_QUESTION, choices=[WATCH_HIDE]))
+        hide = WATCH.begin()
 
         def until() -> str:
-            if asking.done():
+            if hide.is_set():
                 return "closed"
             if time.monotonic() - started > WATCH_MAX_SECONDS:
                 return "timeout"
@@ -464,8 +509,7 @@ class BrowseTool(ToolBase):
             outcome, trail = await drive(call, driver, until, idle_interval=WATCH_IDLE_FRAME_SECONDS,
                                          may_drive=lambda: not kept.lock.locked())
         finally:
-            if not asking.done():
-                asking.cancel()
+            WATCH.over(hide)
         # A page their hand opened loads after the input that opened it
         # was told: where they left the browser is said once at the end.
         left_at = driver.page.url if driver.page is not None else ""
@@ -487,7 +531,7 @@ class BrowseTool(ToolBase):
         await BROWSER.idle(call)
         url = driver.page.url if driver.page is not None else ""
         return {"outcome": outcome, "final_url": url,
-                "summary": {"closed": "The person hid the browser. It stays open, and a run goes on from "
+                "summary": {"closed": "The browser was hidden. It stays open, and a run goes on from "
                                       "where it is.",
                             "timeout": "The watch ended on its own clock.",
                             "browser_closed": "The browser closed."}.get(outcome, outcome)}, "success"
@@ -1316,20 +1360,23 @@ class _Run:
 
     async def yield_to_person(self, waiting: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """The person acted on the screen while the run works, without
-        being asked. The run pauses: what they did reaches the page,
-        pictures follow their hand, and they are asked to say when they
-        are done — then the model is told what they did, and looks again
-        at the page as they left it. A Stop ends the run."""
-        await self.call.progress("The person took the browser")
+        being asked. The run pauses for as long as their hand is on the
+        browser: what they do reaches the page and pictures follow their
+        hand. Nothing is asked of them: when they have been still for
+        HAND_BACK_SECONDS the run goes on by itself, the model is told
+        what they did, and looks again at the page as they left it. To
+        stop the run they stop the session's work, as at any time."""
+        await self.call.progress("You have the browser: the run waits while you use it")
         self.driving = True
         trail: List[str] = []
+        hand = [time.monotonic()]
         try:
             if waiting:
                 trail += await self.driver.dispatch(waiting)
                 asyncio.get_running_loop().create_task(PICTURES.soon(self.call, self.driver, fast=True))
-            answer, more = await self._while_asked(
-                "You are using the browser on the screen, so the run waits. Answer when you are done, and it "
-                "goes on from the page as you leave it.")
+            _why, more = await drive(
+                self.call, self.driver, hand=hand,
+                until=lambda: "still" if time.monotonic() - hand[0] > HAND_BACK_SECONDS else "")
             trail += more
         finally:
             self.driving = False
@@ -1343,37 +1390,48 @@ class _Run:
             ("they " + "; ".join(trail[-TRAIL_SHOWN:]) + "; then handed it back — look again"
              if trail else
              "they handed it back; the page is as they left it — look again"))
-        if answer != DONE:
-            return {"outcome": "stopped_by_person" if answer == STOP else "stopped",
-                    "summary": "Stopped when the person took the browser, as they asked." if answer == STOP
-                    else "Stopped when the person took the browser: nobody said they were done."}
-        await self.call.progress("The person handed the browser back")
+        await self.call.progress("Going on from where you left the browser")
         return None
 
     async def _while_asked(self, question: str) -> Tuple[Optional[str], List[str]]:
-        """The browser in the person's hand while a question waits for
-        their Done or Stop: (their answer, what they did in words)."""
+        """The browser in the person's hand for what only they can do,
+        while a question says what that is: (their answer, what they did
+        in words). They need not answer: once they have acted and been
+        still for HANDOFF_STILL_SECONDS the question is taken back and
+        it counts as their Done. Stop ends the run."""
         self.cards += 1
         asking = asyncio.ensure_future(self.call.ask(question[: self.CARD_CHARS], choices=[DONE, STOP]))
+        hand = [0.0]
+
+        def until() -> str:
+            if asking.done():
+                return "answered"
+            if hand[0] and time.monotonic() - hand[0] > HANDOFF_STILL_SECONDS:
+                return "still"
+            return ""
+
         try:
-            _why, trail = await drive(self.call, self.driver, until=lambda: "answered" if asking.done() else "")
+            why, trail = await drive(self.call, self.driver, until=until, hand=hand)
         finally:
             if not asking.done():
                 asking.cancel()
+        if why == "still" and not (asking.done() and not asking.cancelled()):
+            return DONE, trail
         answer = asking.result() if asking.done() and not asking.cancelled() else None
         return answer, trail
 
     async def handoff(self, reason: str) -> bool:
         """The person takes the browser over: the screen and a question
         together. Pictures keep flowing and their hand reaches the page
-        until they answer Done."""
+        until they have done it: the run sees that by itself when their
+        hand is still again, or they answer Done."""
         self.handoffs += 1
         await self.call.progress(f"Handing the browser to you: {reason}")
         before = (await self.driver.snapshot()).signature
         self.driving = True
         try:
             answer, trail = await self._while_asked(
-                f"{reason} Please do it on the screen, and then answer.")
+                f"{reason} Please do it on the screen. The run goes on by itself when you have done it.")
         finally:
             self.driving = False
         if answer == DONE:
