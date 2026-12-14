@@ -21,14 +21,17 @@ screen") is the browser's picture: what a member does on it is done to
 the page as it arrives, and a new picture follows. A member who acts on
 it while a run works pauses the run for as long as their hand is on it:
 nothing is asked of them, and the run goes on by itself when they stop.
-A browser shown on request asks nothing either. Only a hand-over, when
-a page wants a person, is the screen and a question together, and even
-that goes on by itself once they have done it.
+The screen is the run's, not a call's: a browser once used or asked for
+stays shown after the call ends, by the run itself, until a member asks
+to hide or close it or nobody has used it for a long while. Only a
+hand-over, when a page wants a person, is the screen and a question
+together, and even that goes on by itself once they have done it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import time
@@ -81,8 +84,11 @@ class Pictures:
     def __init__(self):
         self.sending = False
         self.wanted = False
-        #: the calls showing the screen now
+        #: what shows the screen now: calls, and the showing between them
         self.users = 0
+        #: the picture on the screen, by its digest, and when it was sent
+        self.last = b""
+        self.sent_at = 0.0
 
     async def show(self, call, driver, fast: bool = False) -> None:
         if self.sending:
@@ -95,10 +101,26 @@ class Pictures:
                 if driver.page is None:
                     return
                 image = await driver.frame(fast=fast)
+                if self.users == 0:
+                    # Nothing shows the screen any more: a picture taken meanwhile would open it again.
+                    return
                 if image and driver.page is not None:
-                    size = driver.page.viewport_size
-                    width, height = (size["width"], size["height"]) if size else VIEWPORT
-                    await call.screen.show(image, width, height)
+                    # The picture already on the screen is not sent again: a page that stands still costs
+                    # nothing. One is sent all the same every PICTURE_AGAIN_SECONDS, which also tells the
+                    # runtime that the run is there.
+                    mark, now = hashlib.blake2b(image, digest_size=16).digest(), time.monotonic()
+                    if mark != self.last or now - self.sent_at > PICTURE_AGAIN_SECONDS or not call.screen.open:
+                        size = driver.page.viewport_size
+                        width, height = (size["width"], size["height"]) if size else VIEWPORT
+                        # Marked before it is sent: a picture that was refused (the session is stopped) is
+                        # tried again when the page changes, or with the next one that is sent again.
+                        self.last, self.sent_at = mark, now
+                        await call.screen.show(image, width, height)
+                        if self.users == 0:
+                            # The screen was closed while this picture was on its way: it stays closed.
+                            self.last = b""
+                            await call.screen.close()
+                            return
                 if not self.wanted:
                     return
         finally:
@@ -118,6 +140,7 @@ class Pictures:
     async def leave(self, call) -> None:
         self.users = max(0, self.users - 1)
         if self.users == 0:
+            self.last = b""
             try:
                 await call.screen.close()
             except Exception:
@@ -189,11 +212,16 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-#: A watch (the browser shown on request) ends on its own after this.
-WATCH_MAX_SECONDS = 3600
-#: While the person only watches, a picture this often; acting on the
-#: screen makes pictures follow their hand (HANDOFF_FRAME_MIN_SECONDS).
+#: A browser that is shown and that nobody uses, no run and no hand, is hidden and closed after this long.
+SHOWN_IDLE_SECONDS = int(os.environ.get("DECENTAI_BROWSER_SHOWN_SECONDS") or 1800)
+#: While the person only watches, a picture this often at most; acting on the screen makes pictures follow
+#: their hand (HANDOFF_FRAME_MIN_SECONDS).
 WATCH_IDLE_FRAME_SECONDS = 1.0
+#: The picture on the screen is sent again after this long though nothing changed.
+PICTURE_AGAIN_SECONDS = 20.0
+#: What a person did on a shown browser is noted, and a sign-in of theirs kept, once their hand has been still
+#: this long.
+PERSON_STILL_SECONDS = 5.0
 #: A person who took the browser while a run works has let it go when their hand has been still this long:
 #: nothing is asked of them, and the run goes on from the page as they left it.
 HAND_BACK_SECONDS = 4.0
@@ -202,31 +230,48 @@ HAND_BACK_SECONDS = 4.0
 HANDOFF_STILL_SECONDS = 6.0
 
 
-class Watch:
-    """The watch that shows the browser now, if any. A watch asks the members nothing: it shows the browser
-    until it is told to hide (another call of the function, with ``action: hide``), the browser closes, or its
-    own clock ends it. A second one is not opened beside it."""
+class Shown:
+    """The browser on the run's screen between calls. The screen is the run's, not a call's: a browser that a run
+    used, or that was asked for, stays shown after the call ends, pictures flow, and a member's hand reaches the
+    page, with nothing asked of anyone. It ends when it is told to hide, when the browser closes, or when nobody
+    has used the browser for SHOWN_IDLE_SECONDS."""
 
     def __init__(self):
+        self.task: Optional[asyncio.Task] = None
         self.hide: Optional[asyncio.Event] = None
+        self.kept: Optional["Kept"] = None
 
-    def begin(self) -> asyncio.Event:
-        self.hide = asyncio.Event()
-        return self.hide
+    def on(self, kept: Optional["Kept"] = None) -> bool:
+        """Whether a browser is shown: this one, when one is named."""
+        return self.task is not None and not self.task.done() and (kept is None or self.kept is kept)
+
+    def start(self, tool, call, kept: "Kept") -> bool:
+        """Shows this browser from now on: whether it was not shown already."""
+        if self.on(kept):
+            return False
+        if self.on():
+            self.hide.set()
+        self.hide, self.kept = asyncio.Event(), kept
+        # Counted now, not when the task first runs: the screen never closes in between.
+        PICTURES.join()
+        self.task = asyncio.get_running_loop().create_task(tool.shown(call, kept, self.hide))
+        return True
 
     def over(self, hide: asyncio.Event) -> None:
         if self.hide is hide:
-            self.hide = None
+            self.task = self.hide = self.kept = None
 
-    def end(self) -> bool:
-        """Tells the watch to hide: whether one was showing."""
-        if self.hide is None:
+    async def end(self) -> bool:
+        """Ends the showing, and waits until what a member did on it is noted: whether a browser was shown."""
+        if not self.on():
             return False
+        task = self.task
         self.hide.set()
+        await asyncio.wait([task], timeout=15)
         return True
 
 
-WATCH = Watch()
+SHOWN = Shown()
 
 
 #: A session's browser nobody has used for this long is closed: Chromium
@@ -278,6 +323,9 @@ class Browser:
         follow-up."""
         kept = self.kept
         if kept is None or IDLE_CLOSE_SECONDS <= 0:
+            return
+        if SHOWN.on(kept):
+            # A shown browser has its own, longer clock.
             return
         if kept.closing is not None:
             kept.closing.cancel()
@@ -434,40 +482,41 @@ class BrowseTool(ToolBase):
         except Exception as exc:  # the browser died, the model refused
             outcome = {"outcome": "failed", "summary": f"The run stopped: {exc}"}
         finally:
-            result = await run.close(outcome)
-            if driver.page is not None:
-                kept = BROWSER.keep(driver)
-                kept.last = brain.memory.handed_on(goal, result["outcome"], result["summary"])
-                BROWSER.remember(result.get("final_url", ""))
-            else:
-                await driver.stop()
+            # The browser stays on the screen when the run is done: held here while the run lets go of the
+            # screen, so that it never closes in between, and shown from then on by the run itself.
+            PICTURES.join()
+            try:
+                result = await run.close(outcome)
+                if driver.page is not None:
+                    kept = BROWSER.keep(driver)
+                    kept.last = brain.memory.handed_on(goal, result["outcome"], result["summary"])
+                    BROWSER.remember(result.get("final_url", ""))
+                    SHOWN.start(self, call, kept)
+                else:
+                    await driver.stop()
+            finally:
+                await PICTURES.leave(call)
         return result, "success"
 
     async def watch(self, call):
         """The browser shown on request, before anything is asked: the
         session's kept browser, or a fresh one that is kept from now on,
-        at its start page (a box for an address) when it was nowhere. Pictures flow, the person's hand reaches the
-        page, and whatever they did — a sign-in above all — is the
-        browser's state for the next run. It asks them nothing. It ends
-        when it is told to hide (``action: hide``), when the browser is
-        closed (``action: quit``), or on its own clock. Never holds the
-        browser's lock: a run takes it whenever it needs to, and the
-        person watches the run work, and goes on watching when it is
-        done."""
+        at its start page (a box for an address) when it was nowhere.
+        It answers at once: the browser stays shown by the run itself
+        (``shown``), as after a run. ``action: hide`` shows it no more
+        and leaves it open; ``action: quit`` closes it."""
         kept = BROWSER.get()
         action = str(call.inputs.get("action") or "open")
         if action == "quit":
-            WATCH.end()
-            return await self._quit(call, kept)
-        here = kept.driver.page.url if kept is not None and kept.driver.page is not None else ""
+            await SHOWN.end()
+            return await self._quit(call, BROWSER.get())
         if action == "hide":
-            shown = WATCH.end()
+            shown = await SHOWN.end()
+            kept = BROWSER.get()
+            here = kept.driver.page.url if kept is not None and kept.driver.page is not None else ""
             return {"outcome": "closed", "final_url": here,
                     "summary": "The browser is hidden. It stays open, and a run goes on from where it is."
                     if shown else "The browser was not shown."}, "success"
-        if WATCH.hide is not None and kept is not None:
-            return {"outcome": "shown", "final_url": here,
-                    "summary": "The browser is shown already. Call browse_run for what is asked of it."}, "success"
         if kept is None:
             resume = BROWSER.was
             driver = Driver(headless=self._headless())
@@ -487,29 +536,71 @@ class BrowseTool(ToolBase):
             except Exception:
                 pass
         await call.progress("Showing the browser")
-        started = time.monotonic()
-        opened_at = driver.page.url if driver.page is not None else ""
-        PICTURES.join()
+        new = SHOWN.start(self, call, kept)
         await PICTURES.soon(call, driver)
-        hide = WATCH.begin()
+        here = driver.page.url if driver.page is not None else ""
+        where = f" at {here}" if here.startswith(("http://", "https://")) else " at its start page"
+        return {"outcome": "shown", "final_url": here,
+                "summary": ("The browser is shown" if new else "The browser was shown already") + where +
+                           ". It stays shown until a member asks to hide or close it. Call browse_run for what is "
+                           "asked of it."}, "success"
+
+    async def shown(self, call, kept: Kept, hide: asyncio.Event) -> None:
+        """The browser on the screen between calls, for as long as it is
+        shown (``Shown``): pictures flow, and a member's hand reaches the
+        page whenever no run holds the browser. A run takes it whenever
+        it needs to, and the members watch the run work. What a member
+        did by hand is noted, and a sign-in of theirs kept, once their
+        hand is still. ``call`` is the call that began it: only its way
+        to the runtime is used, which is the run's and outlasts it."""
+        driver = kept.driver
+        hand, used, noted = [0.0], [time.monotonic()], [0.0]
+        opened_at = driver.page.url if driver.page is not None else ""
+        why = ""
 
         def until() -> str:
+            now = time.monotonic()
+            if kept.lock.locked():
+                used[0] = now
+            used[0] = max(used[0], hand[0])
             if hide.is_set():
-                return "closed"
-            if time.monotonic() - started > WATCH_MAX_SECONDS:
-                return "timeout"
-            if driver.page is None:
+                return "hidden"
+            if driver.page is None or BROWSER.kept is not kept:
                 return "browser_closed"
+            if now - used[0] > SHOWN_IDLE_SECONDS:
+                return "idle"
+            if hand[0] > noted[0] and now - hand[0] > PERSON_STILL_SECONDS and not kept.lock.locked():
+                return "still"
             return ""
 
-        # A run of the same session may take the browser while the person
-        # watches: the picture goes on, and what the person does then is
-        # the run's to take.
         try:
-            outcome, trail = await drive(call, driver, until, idle_interval=WATCH_IDLE_FRAME_SECONDS,
-                                         may_drive=lambda: not kept.lock.locked())
+            while why in ("", "still"):
+                why, trail = await drive(call, driver, until, idle_interval=WATCH_IDLE_FRAME_SECONDS,
+                                         may_drive=lambda: not kept.lock.locked(), hand=hand)
+                noted[0] = time.monotonic()
+                opened_at = await self._person_left(call, driver, trail, opened_at)
+        except Exception:
+            why = why or "failed"
         finally:
-            WATCH.over(hide)
+            SHOWN.over(hide)
+            await PICTURES.leave(call)
+        if why == "idle" and BROWSER.kept is kept and not kept.lock.locked():
+            # Nobody used it for a long while: the browser itself goes, and the run is free to end.
+            if driver.page is not None:
+                BROWSER.remember(driver.page.url)
+            BROWSER.last = kept.last
+            await BROWSER.drop()
+            try:
+                await call.asked("wait", {"seconds": 0})
+            except Exception:
+                pass
+        elif why == "hidden" and BROWSER.kept is kept:
+            await BROWSER.idle(call)
+
+    async def _person_left(self, call, driver: Driver, trail: List[str], opened_at: str) -> str:
+        """What a member did on the shown browser, kept: in words on the
+        site's notes, and a sign-in as the site's session. Gives where
+        the browser is now."""
         # A page their hand opened loads after the input that opened it
         # was told: where they left the browser is said once at the end.
         left_at = driver.page.url if driver.page is not None else ""
@@ -527,14 +618,7 @@ class BrowseTool(ToolBase):
                 # another, and the next run may start at either.
                 for domain in dict.fromkeys((domain_of(driver.page.url), domain_of(opened_at))):
                     await _Run.keep_session(call, driver, domain)
-        await PICTURES.leave(call)
-        await BROWSER.idle(call)
-        url = driver.page.url if driver.page is not None else ""
-        return {"outcome": outcome, "final_url": url,
-                "summary": {"closed": "The browser was hidden. It stays open, and a run goes on from "
-                                      "where it is.",
-                            "timeout": "The watch ended on its own clock.",
-                            "browser_closed": "The browser closed."}.get(outcome, outcome)}, "success"
+        return left_at or opened_at
 
     @staticmethod
     async def _quit(call, kept: Optional[Kept]):

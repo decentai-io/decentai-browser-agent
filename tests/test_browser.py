@@ -221,11 +221,16 @@ def showing(agents, seen):
     return progress
 
 
-async def hidden(agent, executor, watching):
-    """The shown browser told to hide, as the model does when a member asks: what the watch then gives."""
+async def hidden(agent, executor):
+    """The shown browser told to hide, as the model does when a member asks: what that call gives."""
     told, status = await executor.invoke(agent, "browse_watch", {"action": "hide"}, chat_level=2)
     assert status == "success" and told["outcome"] == "closed" and "hidden" in told["summary"], told
-    return await asyncio.wait_for(watching, 20)
+    return told
+
+
+def touch(agent, events):
+    """What a member does on a run's screen, written to the run as one line: a call need not be open."""
+    agent.send({"input": events})
 
 
 def pressed(key, **more):
@@ -610,9 +615,9 @@ class TestShopping:
         assert any(line.startswith("click [") for line in executor.progress)
         assert result["final_url"].endswith("/ordered") and result["file_ref"] in executor.files
         # The browser was shown on the screen, a picture at a time, and
-        # closed at the end.
-        assert executor.screens and executor.screens[-1] is None
-        assert all(screen["width"] == 1280 and screen["height"] == 800 for screen in executor.screens[:-1])
+        # stays shown when the run is done: nothing closed it.
+        assert executor.screens and None not in executor.screens
+        assert all(screen["width"] == 1280 and screen["height"] == 800 for screen in executor.screens)
         # ...and as a table, told in words.
         [table] = [said["text"] for said in executor.said if said.get("text", "").startswith("**What was found**")]
         assert len([line for line in table.splitlines() if line.startswith("| ")]) == 1 + 3
@@ -654,61 +659,51 @@ class TestShopping:
         # Between calls the run asked its runtime to wait for it, so the
         # browser is there for a follow-up.
 
-    def test_a_watch_shows_the_browser_until_done_or_a_run_takes_it(self, agents, shop):
-        """The browser on request: a watch shows the session's browser
-        on the screen, ends when the person answers that they are done,
-        and yields when a run of the same session takes the browser —
-        which then continues from the page the person left."""
+    def test_the_browser_stays_shown_after_a_run_and_asks_nothing(self, agents, shop):
+        """A member said "go to the shop": the run went there and the
+        browser closed, though nobody asked for that. A browser a run
+        used stays on the screen when the call ends, by the run itself:
+        pictures go on, a member's hand reaches the page with no call
+        open, and the next run works in it while they watch. Nothing is
+        asked of anyone. It goes when a member asks to hide it."""
         executor, provider, mind, person = make(shop)
-        seen = {}
-        executor.sinks.progress = showing(agents, seen)
+        browser = agents["browser"]
 
         async def scenario():
             await opened_at(agents, executor, shop.url)
-            seen.pop("call_id", None)
-            watching = asyncio.ensure_future(executor.invoke(
-                agents["browser"], "browse_watch", {}, chat_level=2))
-            while "call_id" not in seen:
-                await asyncio.sleep(0.05)
-            await asyncio.sleep(0.5)
+            asked = len(person.asked)
+            await asyncio.sleep(1.5)
+            # No call is open, and the screen is.
+            assert not browser.calls and executor.screens and executor.screens[-1] is not None
+            # Asked for when it is shown already, it is not opened a second time.
+            again, _ = await executor.invoke(browser, "browse_watch", {}, chat_level=2)
+            assert again["outcome"] == "shown" and "shown already" in again["summary"], again
             # The person goes to the shop's first link by the keyboard.
-            # Nobody is asked anything: the browser is hidden when that
-            # is asked for.
-            assert await executor.screen_input(seen["call_id"], pressed("Tab") + pressed("Enter"))
-            await asyncio.sleep(1.0)
-            # A second watch is not opened beside the one that shows.
-            twice, _ = await executor.invoke(agents["browser"], "browse_watch", {}, chat_level=2)
-            assert twice["outcome"] == "shown", twice
-            closed = await hidden(agents["browser"], executor, watching)
-            # What the person did in the watched browser is on the
+            touch(browser, pressed("Tab") + pressed("Enter"))
+            # Their hand still for a while, what they did is on the
             # site's notes, before any run rewrites them.
+            await asyncio.sleep(8.0)
             noted = [row["values"]["notes"] for row in provider.data.get("notes", {}).values()]
-            seen.pop("call_id")
-            # A second watch stays up while a run takes the browser; the
-            # person keeps watching, and is done when the run is.
-            watching = asyncio.ensure_future(executor.invoke(
-                agents["browser"], "browse_watch", {}, chat_level=2))
-            while "call_id" not in seen:
-                await asyncio.sleep(0.05)
-            ran = await executor.invoke(agents["browser"], "browse_run", {
+            assert len(person.asked) == asked, person.asked
+            ran = await executor.invoke(browser, "browse_run", {
                 "goal": "Put the dumbbell under 500 in my basket and order it",
                 "start_url": shop.url}, chat_level=2)
-            assert not watching.done(), "the watch outlives the run"
-            after = await hidden(agents["browser"], executor, watching)
-            return closed, after, ran, noted
+            await asyncio.sleep(1.0)
+            assert executor.screens[-1] is not None, "the browser is still shown after the run"
+            closed = await hidden(browser, executor)
+            await asyncio.sleep(0.5)
+            assert executor.screens[-1] is None, "hidden, the screen is closed"
+            unshown, _ = await executor.invoke(browser, "browse_watch", {"action": "hide"}, chat_level=2)
+            return closed, ran, noted, unshown
 
-        (closed, s1), (after, s2), (ran, s3), noted = run(scenario())
-        assert s1 == "success" and closed["outcome"] == "closed", closed
-        # The keys took the page to one of its links.
-        assert closed["final_url"].rsplit("/", 1)[1] in ("items", "login", "basket"), closed
-        assert any("WHAT THE PERSON DID THEMSELVES" in n and "pressed Enter" in n
-                   and "the page became " + closed["final_url"] in n for n in noted), noted
+        closed, (ran, s3), noted, unshown = run(scenario())
+        assert any("WHAT THE PERSON DID THEMSELVES" in n and "pressed Enter" in n and "the page became " in n
+                   for n in noted), noted
         assert s3 == "success" and ran["outcome"] == "done", ran
-        assert s2 == "success" and after["outcome"] == "closed", after
-        assert after["final_url"].endswith("/ordered"), "the watch showed the run's browser to the end"
+        assert closed["final_url"].endswith("/ordered"), closed
+        assert "stays open" in closed["summary"] and "not shown" in unshown["summary"], (closed, unshown)
         # A shown browser asks the person nothing, and nothing of theirs is waited for before a run works.
         assert not any(WATCHED in q.lower() or "browser is" in q.lower() for q in person.asked), person.asked
-        assert "hidden" in closed["summary"] and "stays open" in closed["summary"], closed
 
     def test_a_browser_that_was_nowhere_opens_at_a_box_for_an_address(self, agents, shop):
         """A browser shown to a person before it went anywhere was a
@@ -716,61 +711,49 @@ class TestShopping:
         picture has no address bar. It opens at a start page with one
         box; an address typed there, and Enter, is where it goes."""
         executor, provider, mind, person = make(shop)
-        fresh = {"browser": another_session(agents)}
-        seen = {}
-        executor.sinks.progress = showing(fresh, seen)
+        fresh = another_session(agents)
 
         async def scenario():
-            watching = asyncio.ensure_future(executor.invoke(fresh["browser"], "browse_watch", {}, chat_level=2))
-            while "call_id" not in seen:
-                await asyncio.sleep(0.05)
+            shown, status = await executor.invoke(fresh, "browse_watch", {}, chat_level=2)
+            assert status == "success" and shown["outcome"] == "shown" and "start page" in shown["summary"], shown
             await asyncio.sleep(1.0)
             # The box has the keyboard from the start: nothing is clicked first.
-            assert await executor.screen_input(seen["call_id"], typed(shop.url + "/login") + pressed("Enter"))
+            touch(fresh, typed(shop.url + "/login") + pressed("Enter"))
             await asyncio.sleep(2.0)
-            return await hidden(fresh["browser"], executor, watching)
+            return await hidden(fresh, executor)
 
-        closed, status = run(scenario())
-        assert status == "success" and closed["outcome"] == "closed", closed
+        closed = run(scenario())
         assert closed["final_url"] == shop.url + "/login", closed
+        assert not person.asked, person.asked
 
     def test_a_sign_in_by_hand_outlasts_the_browser(self, agents, shop):
         """The person signed in to Jira by hand on the screen, and the
         browser closed afterwards: the next run opened a fresh browser
-        at the login page. What they signed in to is kept when the
-        watch ends, so a browser that goes later takes nothing."""
+        at the login page. What they signed in to is kept when their
+        hand is still, or the browser is hidden or closed, so a browser
+        that goes later takes nothing."""
         executor, provider, mind, person = make(shop)
-        seen = {}
-        executor.sinks.progress = showing(agents, seen)
+        browser = agents["browser"]
 
         async def scenario():
             await opened_at(agents, executor, shop.url + "/login")
-            seen.pop("call_id", None)
-            watching = asyncio.ensure_future(executor.invoke(
-                agents["browser"], "browse_watch", {}, chat_level=2))
-            while "call_id" not in seen:
-                await asyncio.sleep(0.05)
-            call_id = seen["call_id"]
             await asyncio.sleep(1.0)
-            await executor.screen_input(call_id, pressed("Tab") + typed(ACCOUNT)
-                                        + pressed("Tab") + typed(PASSWORD) + pressed("Enter"))
+            touch(browser, pressed("Tab") + typed(ACCOUNT) + pressed("Tab") + typed(PASSWORD) + pressed("Enter"))
             for _ in range(200):
                 if shop.logins:
                     break
                 await asyncio.sleep(0.05)
             await asyncio.sleep(1.5)
-            closed = await hidden(agents["browser"], executor, watching)
             # The browser goes — closed on purpose here, or with its run
             # elsewhere — and a run opens a fresh one.
-            await executor.invoke(agents["browser"], "browse_watch", {"action": "quit"}, chat_level=2)
-            ran = await executor.invoke(agents["browser"], "browse_run", {
+            quit_, _ = await executor.invoke(browser, "browse_watch", {"action": "quit"}, chat_level=2)
+            ran = await executor.invoke(browser, "browse_run", {
                 "goal": "Put the dumbbell under 500 in my basket and order it",
                 "start_url": shop.url}, chat_level=2)
-            return closed, ran
+            return quit_, ran
 
-        (closed, s1), (ran, s2) = run(scenario())
-        assert s1 == "success" and closed["outcome"] == "closed", closed
-        assert closed["final_url"].endswith("/items"), closed
+        quit_, (ran, s2) = run(scenario())
+        assert quit_["outcome"] == "quit" and quit_["final_url"].endswith("/items"), quit_
         kept = [row["keys"]["domain"] for row in provider.data.get("session", {}).values()]
         assert kept, "the sign-in by hand was not kept"
         assert s2 == "success" and ran["outcome"] == "done", ran
@@ -784,26 +767,23 @@ class TestShopping:
         """Closing the browser itself remembers where it was; the next
         open in that session starts there, with the site's sign-in."""
         executor, provider, mind, person = make(shop)
+        browser = agents["browser"]
         seen = {}
         executor.sinks.progress = showing(agents, seen)
 
         async def scenario():
             await opened_at(agents, executor, shop.url + "/login")
-            seen.pop("call_id", None)
-            quit_ = await executor.invoke(agents["browser"], "browse_watch", {"action": "quit"}, chat_level=2)
-            seen.pop("call_id", None)
-            watching = asyncio.ensure_future(executor.invoke(
-                agents["browser"], "browse_watch", {}, chat_level=2))
-            while "call_id" not in seen:
-                await asyncio.sleep(0.05)
+            quit_ = await executor.invoke(browser, "browse_watch", {"action": "quit"}, chat_level=2)
             await asyncio.sleep(0.5)
-            resumed = await hidden(agents["browser"], executor, watching)
-            again = await executor.invoke(agents["browser"], "browse_watch", {"action": "quit"}, chat_level=2)
+            # Closed, the browser is no longer on the screen: none of its pictures is the newest thing shown.
+            assert not executor.screens or executor.screens[-1] is None, executor.screens[-1]
+            resumed = await executor.invoke(browser, "browse_watch", {}, chat_level=2)
+            again = await executor.invoke(browser, "browse_watch", {"action": "quit"}, chat_level=2)
             return quit_, resumed, again
 
         (quit_, s1), (resumed, s2), (again, s3) = run(scenario())
         assert s1 == "success" and quit_["outcome"] == "quit" and quit_["final_url"].endswith("/login"), quit_
-        assert s2 == "success" and resumed["final_url"].endswith("/login"), resumed
+        assert s2 == "success" and resumed["outcome"] == "shown" and resumed["final_url"].endswith("/login"), resumed
         assert any(p.startswith("Resuming at ") for p in seen["progress"])
         assert s3 == "success" and again["outcome"] == "quit", again
 

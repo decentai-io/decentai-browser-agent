@@ -120,8 +120,15 @@ it. A member's pointer, keys and text reach the page as they come
 (`tools/driver.py`, `dispatch`); a key with others held is pressed as
 one, and typing comes as text. What they did is told back in words —
 "clicked the button 'Add to basket'", "typed into the field 'Email'",
-"entered the password" — never what they typed. The screen closes when
-the call ends.
+"entered the password" — never what they typed.
+
+The screen is the run's, not a call's: a browser that a run used, or
+that was asked for, stays shown when the call ends. The run itself goes
+on sending its picture, only when it changed, and feeding a member's
+hand to the page, with no call open and nothing asked of anyone. It is
+shown until a member asks to hide or close it, or until nobody, no run
+and no hand, has used it for 30 minutes; it is then closed, and where it
+was is remembered.
 
 A member who acts on the screen while a run works takes the browser:
 the run pauses for as long as their hand is on it, and their hand
@@ -134,17 +141,19 @@ what they did and looks again at the page as they left it.
 | Function | Level | What it does |
 |---|---|---|
 | `browse_run` | 1 | Does what the goal says from `start_url`, up to `max_steps` (60 by default, 200 at most). Without `start_url` it continues on the page the session's browser was left at. `files` are the ids of files a member gave for a page to take (`upload`). Returns the outcome (`done`, `stopped`, `stopped_by_person` when a member answered Stop, `failed`, `budget`), a summary, the records found, the steps taken, the final URL, a screenshot's id (`file_ref`), what was approved, how many handoffs, any downloads (each handed over as a file), and the run's figures. Records too many for the result are handed over whole as `records.json` (`records_file`), and several are also told as a table, in parts when long |
-| `browse_watch` | 0 | Shows the session's browser on the screen and keeps it shown. It asks the members nothing and waits for nothing: a `browse_run` called meanwhile works in the same browser, the members watch it, and the browser stays shown after it. A member may also look, sign in or go somewhere themselves, at any time. The model calls it when a member wants to see or use the browser, not as a step in a task. A browser that was nowhere yet opens at a start page with one box, for an address or a search, since a page shown as a picture has no address bar. `action: hide` shows it no more and leaves it open; `action: quit` closes the browser and remembers where it was |
+| `browse_watch` | 0 | Shows the session's browser on the screen, where it stays shown, and answers at once. It asks the members nothing. The model calls it when a member wants to see or use the browser and none is shown, not as a step in a task. A browser that was nowhere yet opens at a start page with one box, for an address or a search, since a page shown as a picture has no address bar. `action: hide` shows it no more and leaves it open; `action: quit` closes the browser and remembers where it was |
 | `browse_screenshot` | 0 | Opens a page and returns a screenshot as a file, with its title and final URL |
 
 A run serves one session, so it holds one browser: it stays open after
 a call, and a follow-up in the same session continues where the last
-call stopped. After each call the run asks its runtime to wait for it
-as long as the browser is kept. Chromium is most of a run's memory, so a
-browser nobody has used for three minutes
-(`DECENTAI_BROWSER_IDLE_SECONDS`, 180) is closed; where it was and what
-the last call did are kept while the run lives, and the next call opens
-a browser there, signed in by the site's session.
+call stopped. Chromium is most of a run's memory, so a browser that
+nobody uses is closed: a shown one after 30 minutes
+(`DECENTAI_BROWSER_SHOWN_SECONDS`, 1800), a hidden one after three
+(`DECENTAI_BROWSER_IDLE_SECONDS`, 180). The pictures of a shown browser
+tell the runtime that the run is there; for a hidden one the run asks
+its runtime to wait for it as long as the browser is kept. Where it was
+and what the last call did are kept while the run lives, and the next
+call opens a browser there, signed in by the site's session.
 
 What the run is given: 1,024 MiB of memory (Chromium's renderer and
 browser processes, with the run's `/tmp` and `/dev/shm`, which count

@@ -10,7 +10,7 @@
   ],
   "agent_id": "browser",
   "agent_name": "Browser",
-  "agent_version": "3.1.3",
+  "agent_version": "3.2.0",
   "agent_description": "Drives a real web browser on any site, for what no other agent covers: prefer a dedicated agent when one is installed for the site. It goes somewhere and finds, reads, compares, fills in, buys or signs in, and reads a page as a person would see it. The members watch the browser on the screen, and may be asked to take it over when a site wants a person. Sign-ins are the agent's to ask for: it asks for what a site's sign-in needs once, and keeps it as a secret of the space; a one-time code is asked every time and never kept. Never ask a member for a password in words. Anything that can't be taken back (paying, ordering, sending, deleting, publishing) stops and asks a member first, and so does any change at all when they asked only to look, and any script it wants to run in the page.",
   "network_hosts": [
     "any"
@@ -22,7 +22,7 @@
     {
       "id": "browse_run",
       "name": "Run",
-      "description": "Does what the goal says in a real browser: looks at the page, acts, looks again, up to max_steps. For anything on a website. Give the goal in the member's own words, and start_url to begin or go elsewhere; without it, a follow-up goes on from the page the last call left, as the browser stays open. When they asked only to look, say so in the goal. For data a site holds as a list (tickets, orders, rows), say in the goal what is wanted of every row: it reads what the page fetched rather than the screen. files: the ids of files a page must take. Returns the outcome (done, stopped, stopped_by_person when a member answered Stop, failed, budget), a summary, the records found (also told as a table when there are several), the steps, the final address, a screenshot (file_ref), the downloads, what was approved, how often it handed the browser over, and its figures. Tell the members what was approved, and say when it handed the browser over. On budget it ran out of steps: offer to go on with a narrower goal.",
+      "description": "Does what the goal says in a real browser: looks at the page, acts, looks again, up to max_steps. For anything on a website. Give the goal in the member's own words, and start_url to begin or go elsewhere; without it, a follow-up goes on from the page the last call left, as the browser stays open and shown. When they asked only to look, say so in the goal. For data a site holds as a list (tickets, orders, rows), say in the goal what is wanted of every row: it reads what the page fetched rather than the screen. files: the ids of files a page must take. Returns the outcome (done, stopped, stopped_by_person when a member answered Stop, failed, budget), a summary, the records found (also told as a table when there are several), the steps, the final address, a screenshot (file_ref), the downloads, what was approved, how often it handed the browser over, and its figures. Tell the members what was approved, and say when it handed the browser over. On budget it ran out of steps: offer to go on with a narrower goal.",
       "level": 1,
       "timeout_seconds": 1800,
       "inputs": {
@@ -153,9 +153,9 @@
     {
       "id": "browse_watch",
       "name": "Watch",
-      "description": "Shows this session's browser in the session and keeps it shown: the page the last call left, or a start page with a box for an address. It asks the members nothing and waits for nothing: while the browser shows, call browse_run as you would without it; the members watch the run work, and the browser stays shown after it. Never ask a member to answer, to hide the browser or to hand it back first. A member may use the browser themselves at any time, also while a run works: the run waits while their hand is on it and goes on by itself. What they did is kept on the site's notes, in words, never what they typed; a sign-in they did is kept as the site's session. Call it when a member wants to see or use the browser; it is not a step in a task. The call ends only when the browser is hidden, so do not wait for it. When a member asks to hide or close the browser, call it with action \"hide\" (shown no more, stays open) or \"quit\" (closed; where it was is remembered while the run lasts).",
+      "description": "Shows this session's browser in the session, where it stays shown: the page the last call left, or a start page with a box for an address. It answers at once. A browser that browse_run used stays shown too, so call this only when a member wants to see or use the browser and none is shown. It asks the members nothing: never ask a member to answer, to hide the browser or to hand it back. A member may use the shown browser themselves at any time, also while a run works: the run waits while their hand is on it and goes on by itself. What they did is kept on the site's notes, in words, never what they typed; a sign-in they did is kept as the site's session. Only when a member asks to hide or close the browser, call it with action \"hide\" (shown no more, stays open) or \"quit\" (closed; where it was is remembered while the run lasts). A shown browser that nobody uses for 30 minutes is closed.",
       "level": 0,
-      "timeout_seconds": 3600,
+      "timeout_seconds": 120,
       "inputs": {
         "type": "object",
         "additionalProperties": false,
