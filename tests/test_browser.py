@@ -726,6 +726,41 @@ class TestShopping:
         assert closed["final_url"] == shop.url + "/login", closed
         assert not person.asked, person.asked
 
+    def test_a_browser_asked_for_at_an_address_opens_there_before_it_is_shown(self, agents, shop):
+        """A member asked for the browser at a site. It was shown
+        empty, and they had to say again where to go: the call had no
+        way to take an address. With one, the browser is opened there
+        first and shown then; a shown browser is sent there the same
+        way, and what cannot be opened is said, with the browser shown
+        all the same."""
+        executor, provider, mind, person = make(shop)
+        fresh = another_session(agents)
+
+        async def scenario():
+            shown, status = await executor.invoke(fresh, "browse_watch", {"url": shop.url + "/login"}, chat_level=2)
+            assert status == "success" and shown["outcome"] == "shown", shown
+            assert shown["final_url"] == shop.url + "/login" and "start page" not in shown["summary"], shown
+            assert executor.screens and None not in executor.screens, executor.screens
+            # Shown already, it is sent to another address in place: the screen never closes.
+            again, status = await executor.invoke(fresh, "browse_watch", {"url": shop.url}, chat_level=2)
+            assert status == "success" and "shown already" in again["summary"], again
+            assert again["final_url"].rstrip("/") == shop.url, again
+            # What cannot be opened is said, and the browser stays shown where it was, not on an error page.
+            lost, status = await executor.invoke(fresh, "browse_watch", {"url": "http://127.0.0.1:9/"}, chat_level=2)
+            assert status == "success" and lost["outcome"] == "shown" and "did not" in lost["summary"], lost
+            assert lost["final_url"].rstrip("/") == shop.url, lost
+            assert None not in executor.screens, executor.screens
+            await hidden(fresh, executor)
+            # A browser that was nowhere, sent to what cannot be opened: its start page, not an error page.
+            nowhere = another_session(agents)
+            empty, status = await executor.invoke(nowhere, "browse_watch", {"url": "http://127.0.0.1:9/"}, chat_level=2)
+            assert status == "success" and "did not" in empty["summary"] and "start page" in empty["summary"], empty
+            assert empty["final_url"] == "about:blank", empty
+            return await hidden(nowhere, executor)
+
+        run(scenario())
+        assert not person.asked, person.asked
+
     def test_a_sign_in_by_hand_outlasts_the_browser(self, agents, shop):
         """The person signed in to Jira by hand on the screen, and the
         browser closed afterwards: the next run opened a fresh browser

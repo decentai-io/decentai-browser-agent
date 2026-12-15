@@ -500,13 +500,18 @@ class BrowseTool(ToolBase):
 
     async def watch(self, call):
         """The browser shown on request, before anything is asked: the
-        session's kept browser, or a fresh one that is kept from now on,
-        at its start page (a box for an address) when it was nowhere.
-        It answers at once: the browser stays shown by the run itself
-        (``shown``), as after a run. ``action: hide`` shows it no more
-        and leaves it open; ``action: quit`` closes it."""
+        session's kept browser, or a fresh one that is kept from now on.
+        With ``url`` it is opened there first, so it is never shown
+        blank; with none it stays where it is, or is at its start page
+        (a box for an address) when it was nowhere. It answers at once:
+        the browser stays shown by the run itself (``shown``), as after
+        a run. ``action: hide`` shows it no more and leaves it open;
+        ``action: quit`` closes it."""
         kept = BROWSER.get()
         action = str(call.inputs.get("action") or "open")
+        url = str(call.inputs.get("url") or "").strip()
+        if url and "://" not in url:
+            url = "https://" + url
         if action == "quit":
             await SHOWN.end()
             return await self._quit(call, BROWSER.get())
@@ -518,9 +523,11 @@ class BrowseTool(ToolBase):
                     "summary": "The browser is hidden. It stays open, and a run goes on from where it is."
                     if shown else "The browser was not shown."}, "success"
         if kept is None:
-            resume = BROWSER.was
+            # Where it is sent, or else where the session's browser was when it last closed.
+            resume = "" if url else BROWSER.was
             driver = Driver(headless=self._headless())
-            await driver.start(storage_state=await _Run.session_for(call, domain_of(resume)) if resume else None)
+            first = url or resume
+            await driver.start(storage_state=await _Run.session_for(call, domain_of(first)) if first else None)
             if resume:
                 try:
                     await call.progress(f"Resuming at {resume}")
@@ -529,6 +536,22 @@ class BrowseTool(ToolBase):
                     await call.progress(str(exc))
             kept = BROWSER.keep(driver)
         driver = kept.driver
+        problem = ""
+        if url and kept.lock.locked():
+            problem = f" A run is working in it, so it was not sent to {url}."
+        elif url:
+            # Opened before it is shown: a browser that was nowhere is never seen blank.
+            before = driver.page.url if driver.page is not None else ""
+            try:
+                await call.progress(f"Opening {url}")
+                await driver.goto(url)
+                BROWSER.remember(driver.page.url if driver.page is not None else "")
+            except DriverError as exc:
+                problem = f" {exc}"
+                await self._leave_error_page(driver, before)
+            except Exception as exc:
+                problem = f" {url} did not open: {exc}"
+                await self._leave_error_page(driver, before)
         if not kept.lock.locked():
             # Nowhere yet: the start page, with its box for an address, where a blank page would be.
             try:
@@ -541,9 +564,27 @@ class BrowseTool(ToolBase):
         here = driver.page.url if driver.page is not None else ""
         where = f" at {here}" if here.startswith(("http://", "https://")) else " at its start page"
         return {"outcome": "shown", "final_url": here,
-                "summary": ("The browser is shown" if new else "The browser was shown already") + where +
-                           ". It stays shown until a member asks to hide or close it. Call browse_run for what is "
-                           "asked of it."}, "success"
+                "summary": ("The browser is shown" if new else "The browser was shown already") + where + "." +
+                           problem + " It stays shown until a member asks to hide or close it. Call browse_run for "
+                           "what is asked of it."}, "success"
+
+    @staticmethod
+    async def _leave_error_page(driver: Driver, before: str) -> None:
+        """An address that did not load leaves Chromium on an error
+        page of its own: the browser goes back to where it was, or to a
+        blank page, which the start page then takes."""
+        back = before if before.startswith(("http://", "https://")) else "about:blank"
+        for _ in range(4):
+            if driver.page is None:
+                return
+            try:
+                # The error page may still be on its way in, and going back is refused while it is.
+                if driver.page.url.startswith("chrome-error://"):
+                    await driver.page.goto(back, wait_until="domcontentloaded", timeout=10000)
+                    return
+            except Exception:
+                pass
+            await asyncio.sleep(0.25)
 
     async def shown(self, call, kept: Kept, hide: asyncio.Event) -> None:
         """The browser on the screen between calls, for as long as it is
