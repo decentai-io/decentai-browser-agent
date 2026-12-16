@@ -3,8 +3,9 @@
 A real web browser, driven by the session's model, with no
 site-specific code. Given a goal and a page it reads the page, decides a
 few actions, runs them, sees what each one changed, and reads again — up
-to a step budget — while the members watch it on the session's screen,
-and take it over when a site wants a person.
+to a step budget — while the members watch it in the session, on the
+run's screen, and take it over whenever they wish or a site wants a
+person.
 
 ## Try
 
@@ -28,30 +29,39 @@ canvas, a map), a frame a person could act in, or when the model asks
 cache, so the outline carries the rest.
 
 Beside the page: the goal and whether the person asked only to look
-(decided once, from the goal alone, while the browser starts), the plan
-with where each step stands, the ledger (pages visited, presses the
-person approved), the records kept, every action with **what it
-changed** (a new address, a dialog, lines that came and went, or "no
-visible effect"), what the person did on the screen, the site's notes,
-and what an earlier call in the same session did.
+(decided once, from the goal alone, while the browser starts; when that
+cannot be told, as only looking), the plan with where each step stands,
+the ledger (pages visited, presses the person approved), the records
+kept, every action with **what it changed** (a new address, a dialog,
+lines that came and went, or "no visible effect"), what the person did
+on the screen, the ids of the files given for an upload, the site's
+notes, and what an earlier call in the same session did.
 
 The model answers with one JSON object: up to six **actions**, run in
 order; a few words on what it does **next**; and its plan when the plan
 changed. Each action is shown to the members as the call's progress as
 it runs. It writes no reasoning into the answer. What stays the same for
 the whole call — the instructions, the goal, whether to only look, the
-earlier call, the site's notes — comes first in the text the model is
-given, the part a provider caches; the plan, the ledger, the actions and
-the page follow. A provider that refuses to answer (its content filter)
-is said as that, and two refusals in a row end the run. Three answers in
-a row that are not the JSON object end it too, and the result holds the
-last one whole.
+earlier call, the files, the site's notes — comes first in the text the
+model is given, the part a provider caches; the plan, the ledger, the
+actions and the page follow. A provider that refuses to answer (its
+content filter) is said as that, and two refusals in a row end the run.
+Three answers in a row that are not the JSON object end it too, and the
+result holds the last one whole, unless it was cut off.
+
+A `finish` that says the goal is done is checked: when the words it
+gives as evidence are not on the page as it is now, a second call reads
+the final page and says whether the goal shows done there. The first two
+it refuses are told back with what is missing; a third is taken, said as
+not confirmed on the final page.
 
 How much of each part it is shown is a share of the step's prompt
 (`tools/memory.py`); everything is kept by the code and nothing is
 summarised by the model. Where something is cut, the cut is said, with
-how to get the rest (`recall`, `read`). `DECENTAI_BROWSER_PROMPT_CHARS`
-(48,000) is the number a deployment may change.
+how to get the rest (`recall`, `read`). The whole prompt is
+`DECENTAI_BROWSER_PROMPT_CHARS`, 48,000 unless set. This and the other
+variables named here count only where the program is started by hand
+(the tests, a checkout): the engine gives a run no environment.
 
 ## Not doing the same thing twice
 
@@ -60,7 +70,9 @@ failed, it changed nothing, it opened another page, a tab or a dialog,
 or it read something the model must see. An action that changed nothing
 is not done again on the same page: the second try is refused, and the
 model is told. Three actions in a row that changed nothing, or a run
-going in circles, get one call, with a picture, to find another way. When that comes to nothing too, the
+going in circles, get one call, with a picture and at the session's own
+effort (every other step asks for low effort), to find another way. When
+that comes to nothing too, the
 person is offered the browser, once for a page, before the run gives
 up.
 
@@ -87,7 +99,7 @@ words (`tools/inspector.py`).
 | `response` | What came back for one of them, when it is data or text | Free; not while a sign-in is on the page, nor for what was fetched while the person held the browser |
 | `console` | What the page logged, and its errors | Free |
 | `request` | An address of the page's own site, fetched with the page's session | GET only, the same site only |
-| `extract` | JavaScript that only reads, run on a copy of the page | Not asked: see below |
+| `extract` | JavaScript that only reads, run on a copy of the page | Not asked: see below. 4,000 characters at most |
 | `script` | JavaScript, run in the live page | The person's approval every time, asked as a question with the reason and the code whole. 600 characters at most |
 
 An **extraction** runs in a script world of its own, which the page's
@@ -112,20 +124,21 @@ person's session, not the page's content.
 
 ## The screen
 
-While a call works, the browser is on the session's screen: a picture
-of the page (its 1280 × 800 viewport, a JPEG of at most 1 MiB) handed
-over through the file proxy, a new one after each action and about
-once a second meanwhile, several a second while a member's hand is on
-it. A member's pointer, keys and text reach the page as they come
-(`tools/driver.py`, `dispatch`); a key with others held is pressed as
-one, and typing comes as text. What they did is told back in words —
-"clicked the button 'Add to basket'", "typed into the field 'Email'",
-"entered the password" — never what they typed.
+While a call works, the browser is on the run's screen, shown in the
+session: a picture of the page (its 1280 × 800 viewport, a JPEG of at
+most 1 MiB) handed over through the file proxy and kept nowhere, a new
+one after each action and about once a second meanwhile, several a
+second while a member's hand is on it. A member's pointer, keys and
+text reach the page as they come (`tools/driver.py`, `dispatch`); a key
+with others held is pressed as one, and typing comes as text. What they
+did is told back in words — "clicked 'Add to basket' (button)", "typed
+into 'Email' (email)", "entered the password" — never what they typed.
 
 The screen is the run's, not a call's: a browser that a run used, or
 that was asked for, stays shown when the call ends. The run itself goes
-on sending its picture, only when it changed, and feeding a member's
-hand to the page, with no call open and nothing asked of anyone. It is
+on sending its picture when it changed, and the same one every 20
+seconds, and feeding a member's hand to the page, with no call open and
+nothing asked of anyone. It is
 shown until a member asks to hide or close it, or until nobody, no run
 and no hand, has used it for 30 minutes; it is then closed, and where it
 was is remembered.
@@ -140,9 +153,9 @@ what they did and looks again at the page as they left it.
 
 | Function | Level | What it does |
 |---|---|---|
-| `browse_run` | 1 | Does what the goal says from `start_url`, up to `max_steps` (60 by default, 200 at most). Without `start_url` it continues on the page the session's browser was left at. `files` are the ids of files a member gave for a page to take (`upload`). Returns the outcome (`done`, `stopped`, `stopped_by_person` when a member answered Stop, `failed`, `budget`), a summary, the records found, the steps taken, the final URL, a screenshot's id (`file_ref`), what was approved, how many handoffs, any downloads (each handed over as a file), and the run's figures. Records too many for the result are handed over whole as `records.json` (`records_file`), and several are also told as a table, in parts when long |
-| `browse_watch` | 0 | Shows the session's browser on the screen, where it stays shown, and answers at once. It asks the members nothing. The model calls it when a member wants to see or use the browser and none is shown, not as a step in a task. With `url` the browser is opened at that address before it is shown, and a shown browser is sent there in place. With none, a browser that was nowhere yet opens at a start page with one box, for an address or a search, since a page shown as a picture has no address bar. `action: hide` shows it no more and leaves it open; `action: quit` closes the browser and remembers where it was |
-| `browse_screenshot` | 0 | Opens a page and returns a screenshot as a file, with its title and final URL |
+| `browse_run` | 1 | Does what the goal says from `start_url`, up to `max_steps` (60 by default, 200 at most). Without `start_url` it continues on the page the session's browser was left at, or where it was when it closed. `files` are the ids of files a member gave for a page to take (`upload`). Returns the outcome (`done`, `stopped`, `stopped_by_person` when a member answered Stop, `failed`, `budget`), a summary, the records found, the steps taken, the final URL, a screenshot's id (`file_ref`), what was approved, how many handoffs, any downloads (each handed over as a file), and the run's figures. Records too many for the result are handed over whole as `records.json` (`records_file`), and several are also told as a table, in parts when long |
+| `browse_watch` | 0 | Shows the session's browser on the run's screen, in the session, where it stays shown, and answers at once. It asks the members nothing. The model calls it when a member wants to see or use the browser and none is shown, not as a step in a task. With `url` the browser is opened at that address before it is shown, and a shown browser is sent there in place, unless a run is working in it. With none, a browser that was closed reopens where it was, and one that was nowhere yet opens at a start page with one box, for an address or a search (on DuckDuckGo), since a page shown as a picture has no address bar. `action: hide` shows it no more and leaves it open; `action: quit` closes the browser and remembers where it was |
+| `browse_screenshot` | 0 | Opens a page in a browser of its own, not shown and closed after, and returns a screenshot as a file, with its title and final URL |
 
 A run serves one session, so it holds one browser: it stays open after
 a call, and a follow-up in the same session continues where the last
@@ -209,14 +222,14 @@ few dozen).
 
 ## What it keeps
 
-- **Sessions** (`session` records, encrypted): a site's cookies after a
-  sign-in or a handoff, keyed by domain and account, so the next run
-  skips the form.
+- **Sessions** (`session` records, encrypted): a site's cookies and
+  stored values after a sign-in, a script, or a member's hand on the
+  browser, keyed by domain and account, so the next run skips the form.
 - **Site notes** (`notes` records, encrypted, editable by the person), by
   section — signing in, finding things, what to avoid, what the person
   did themselves, and the names the sign-in's fields are saved under —
-  each rewritten on its own after a run, read before the next on that
-  site.
+  the first three rewritten by the model after a run, the other two
+  added to; read before the next run on that site.
 - **Sign-ins** (`logins` secrets, made by a member's answer): what each
   site's sign-in asks, by field name, under the site's name and the
   account; a one-time code is never kept.
@@ -225,14 +238,15 @@ few dozen).
   session without an address starts there.
 
 A site's session is kept whole when it fits in 100 KiB, and as its
-cookies alone when it does not. The final screenshot of every run, and
-any file the model chose to download, are handed over as the session's
-files; nothing keeps them.
+cookies alone when it does not. The final screenshot of every run, any
+file the model chose to download, and `records.json` when the records
+are too many, are handed over: each is a file shared with the session's
+space, and the agent keeps no record of them.
 
 ## Where it may go
 
-Every navigation and every request the page makes is checked: loopback
-and private addresses are refused, so a browser on the runtime host
+Every navigation and every request the page makes is checked: loopback,
+private and link-local addresses are refused, so a browser on the host
 cannot reach a metadata service or the engine itself.
 `DECENTAI_WEB_ALLOW_LOOPBACK=1` is the tests' escape. In the sandbox
 the browser is handed the sandbox's network proxy (`HTTPS_PROXY`),
@@ -260,12 +274,16 @@ browser is reported in the run's summary, not hidden. Set
 ## Tests
 
 `tests/test_browser.py` runs the agent as its own run with a real
-Chromium against a loopback shop: a sign-in, items, a basket, an order
-button, and a page that wants a human. The session's model is scripted;
-the members are a scripted person who answers the questions — the one
-that makes a sign-in a secret among them — and acts on the screen.
+Chromium against a loopback shop (`tests/browser_site.py`): a sign-in,
+also one over two pages in Arabic, items, a basket, an order button,
+and a page that wants a human. The session's model is scripted; the
+members are a scripted person who answers the questions — the one that
+makes a sign-in a secret among them — and acts on the screen. It also
+proves the browser that stays shown, `browse_watch`, a quit browser
+resumed where it was, and a person who takes the browser mid-run.
 `tests/test_browser_revision.py` proves the judge, the memory, the
-looking beneath and a new tab: the shop has a sign-in over two pages in
-Arabic, a list it fetches as data, a link that opens a new tab, and a
-page where nothing moves. `tests/test_browser_proxy.py` runs it behind
-the tests' network proxy, which refuses a name that resolves inside.
+looking beneath (a list the shop fetches as data, scripts and
+extractions), a new tab, a run that is stuck on a page where nothing
+moves, the check of a finish, and a browser closed for want of use.
+`tests/test_browser_proxy.py` runs it behind the tests' network proxy,
+which refuses a name that resolves inside.

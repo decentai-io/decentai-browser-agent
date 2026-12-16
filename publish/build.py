@@ -1,4 +1,4 @@
-"""The source a deployment reads, built from the agent's directory (decentai docs/6-api/13-agents.md):
+"""The source a deployment reads, built from the agent's directory (decentai docs/6-api/14-agents.md):
 
     python -m publish.build --out catalog --carried <directory> [agent ...]
 
@@ -173,7 +173,7 @@ class Agent:
         return body
 
     def samples(self) -> bytes | None:
-        """samples.json and the files it names, zipped (docs/6-api/13-agents.md#samples)."""
+        """samples.json and the files it names, zipped (docs/6-api/14-agents.md#samples)."""
         if not (self.folder / "samples.json").is_file():
             return None
         named = json.loads(read(self.folder / "samples.json"))
